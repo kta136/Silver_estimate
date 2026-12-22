@@ -10,8 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
-import PySide6.QtCore as QtCore
-from PySide6.QtCore import QLockFile, Qt
+from PySide6.QtCore import QLockFile, Qt, QTimer, qInstallMessageHandler
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
@@ -39,6 +38,10 @@ else:
     MainWindowFactory = Callable[..., Any]
 
 
+APP_USER_MODEL_ID = "com.silverestimate.app"
+APP_LOG_NAME = "silver_app"
+
+
 class StartupError(RuntimeError):
     """Raised when the main window cannot complete initialization."""
 
@@ -61,14 +64,7 @@ class ApplicationContext:
         if self.error_reporter is not None:
             self.error_reporter.uninstall()
             self.error_reporter = None
-        main_window_db = getattr(self.main_window, "db", None)
-        if self.main_window and main_window_db:
-            try:
-                main_window_db.close()
-            except Exception as exc:
-                if self.logger:
-                    self.logger.debug("Failed to close database on exit: %s", exc)
-        elif self.db_manager:
+        if self.db_manager is not None:
             try:
                 self.db_manager.close()
             except Exception as exc:
@@ -86,29 +82,9 @@ class ApplicationBuilder:
         self,
         *,
         main_window_factory: MainWindowFactory,
-        startup_controller_factory: Optional[Callable[..., Any]] = None,
-        log_config_getter: Callable[[], dict[str, Any]] = get_log_config,
-        logging_setup: Callable[..., logging.Logger] = setup_logging,
-        asset_resolver: Callable[..., Path] = get_asset_path,
-        icon_factory: Callable[[str], QIcon] = QIcon,
-        qt_handler: Callable[..., None] = qt_message_handler,
-        qt_attributes: tuple[
-            Any, ...
-        ] = qt_bootstrap.available_application_attributes(),
-        user_model_id: str = "com.silverestimate.app",
-        app_name: str = "silver_app",
-        startup_preloader: Callable[[], None] | None = None,
+        startup_preloader: Callable[[], None],
     ) -> None:
         self._main_window_factory = main_window_factory
-        self._startup_controller_factory = startup_controller_factory
-        self._log_config_getter = log_config_getter
-        self._logging_setup = logging_setup
-        self._asset_resolver = asset_resolver
-        self._icon_factory = icon_factory
-        self._qt_handler = qt_handler
-        self._qt_attributes = qt_attributes
-        self._user_model_id = user_model_id
-        self._app_name = app_name
         self._startup_preloader = startup_preloader
 
     def run(self) -> int:
@@ -182,13 +158,10 @@ class ApplicationBuilder:
 
     def _schedule_startup_preload(self, context: ApplicationContext) -> None:
         """Warm safe post-login imports in the background once a dialog event loop runs."""
-        startup_preloader = self._startup_preloader
-        if startup_preloader is None:
-            return
 
         def run_preloader() -> None:
             try:
-                startup_preloader()
+                self._startup_preloader()
             except Exception as exc:
                 if context.logger:
                     context.logger.debug(
@@ -198,25 +171,17 @@ class ApplicationBuilder:
                     )
 
         def start_preloader() -> None:
-            if context.startup_preload_thread is not None:
-                return
-            thread = threading.Thread(
+            context.startup_preload_thread = threading.Thread(
                 target=run_preloader,
                 name="silverestimate-startup-preload",
                 daemon=True,
             )
-            context.startup_preload_thread = thread
-            thread.start()
+            context.startup_preload_thread.start()
 
-        timer_type = getattr(QtCore, "QTimer", None)
-        single_shot = getattr(timer_type, "singleShot", None)
-        if callable(single_shot):
-            single_shot(0, start_preloader)
-        else:
-            start_preloader()
+        QTimer.singleShot(0, start_preloader)
 
     def _configure_logging(self, context: ApplicationContext) -> None:
-        log_config = self._log_config_getter()
+        log_config = get_log_config()
         try:
             logger = self._setup_configured_logging(log_config)
         except OSError as exc:
@@ -245,8 +210,8 @@ class ApplicationBuilder:
                 logger.error("Startup log cleanup failed: %s", exc, exc_info=True)
 
     def _setup_configured_logging(self, log_config: dict[str, Any]) -> logging.Logger:
-        return self._logging_setup(
-            app_name=self._app_name,
+        return setup_logging(
+            app_name=APP_LOG_NAME,
             log_dir=log_config["log_dir"],
             debug_mode=log_config["debug_mode"],
             enable_info=log_config["enable_info"],
@@ -257,21 +222,12 @@ class ApplicationBuilder:
 
     def _configure_qt(self, context: ApplicationContext) -> None:
         qt_bootstrap.configure_qt_before_application()
-        QtCore.qInstallMessageHandler(self._qt_handler)
+        qInstallMessageHandler(qt_message_handler)
         if context.logger:
             context.logger.debug("Qt message handler installed")
 
-        for attr in self._qt_attributes:
-            try:
-                QApplication.setAttribute(attr)
-            except Exception as exc:
-                if context.logger:
-                    context.logger.warning(
-                        "Failed to set Qt attribute %s: %s", attr, exc
-                    )
-
         if sys.platform == "win32":
-            set_app_user_model_id(self._user_model_id)
+            set_app_user_model_id(APP_USER_MODEL_ID)
 
         existing_app = QApplication.instance()
         app = (
@@ -282,22 +238,13 @@ class ApplicationBuilder:
         context.app = app
         apply_light_application_theme(app, context.logger)
         # Hidden parent widget for dialogs shown before the main window exists.
-        # Some tests monkeypatch QApplication with a lightweight stub; skip
-        # QWidget creation there to avoid requiring a real Qt app instance.
-        if type(app).__module__.startswith("PySide6."):
-            dialog_parent = QWidget()
-            dialog_parent.setAttribute(
-                Qt.WidgetAttribute.WA_DontShowOnScreen,
-                True,
-            )
-            context.dialog_parent = dialog_parent
-        else:
-            context.dialog_parent = None
+        context.dialog_parent = QWidget()
+        context.dialog_parent.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
 
         try:
-            icon_path = self._asset_resolver("assets", "icons", "silverestimate.ico")
+            icon_path = get_asset_path("assets", "icons", "silverestimate.ico")
             if icon_path.exists():
-                app.setWindowIcon(self._icon_factory(str(icon_path)))
+                app.setWindowIcon(QIcon(str(icon_path)))
             elif context.logger:
                 context.logger.debug("Application icon not found at %s", icon_path)
         except Exception as exc:
@@ -307,67 +254,26 @@ class ApplicationBuilder:
     def _authenticate(
         self, context: ApplicationContext
     ) -> tuple[Optional["DatabaseManager"], Optional[int]]:
-        status_enum: Any | None = None
-        factory = self._startup_controller_factory
-        if factory is None:
-            from silverestimate.controllers.startup_controller import (
-                StartupController,
-                StartupStatus,
-            )
-
-            factory = StartupController
-            status_enum = StartupStatus
-        else:
-            try:
-                from silverestimate.controllers.startup_controller import (
-                    StartupStatus,
-                )
-
-                status_enum = StartupStatus
-            except Exception:
-                status_enum = None
-
-        try:
-            controller = factory(
-                logger=context.logger,
-                parent=context.dialog_parent,
-            )
-        except TypeError:
-            controller = factory(logger=context.logger)
-        result = controller.authenticate_and_prepare()
-
-        raw_status = getattr(result, "status", None)
-        if hasattr(raw_status, "name"):
-            status_name = getattr(raw_status, "name", "")
-        elif raw_status is None:
-            status_name = ""
-        else:
-            status_name = str(raw_status)
-        cancelled_name = (
-            getattr(status_enum.CANCELLED, "name", "CANCELLED")
-            if status_enum is not None
-            else "CANCELLED"
-        )
-        wiped_name = (
-            getattr(status_enum.WIPED, "name", "WIPED")
-            if status_enum is not None
-            else "WIPED"
-        )
-        ok_name = (
-            getattr(status_enum.OK, "name", "OK") if status_enum is not None else "OK"
+        from silverestimate.controllers.startup_controller import (
+            StartupController,
+            StartupStatus,
         )
 
-        if status_name == cancelled_name:
+        result = StartupController(
+            logger=context.logger, parent=context.dialog_parent
+        ).authenticate_and_prepare()
+
+        if result.status is StartupStatus.CANCELLED:
             if context.logger:
                 context.logger.info("Authentication cancelled by user. Exiting.")
             return None, 0
 
-        if status_name == wiped_name:
+        if result.status is StartupStatus.WIPED:
             if context.logger and not result.silent_wipe:
                 context.logger.info("Data wipe completed. Exiting.")
             return None, 0
 
-        if status_name != ok_name or not result.db:
+        if result.status is not StartupStatus.OK or result.db is None:
             if context.logger:
                 context.logger.critical(
                     "Startup failed during authentication or database initialization."

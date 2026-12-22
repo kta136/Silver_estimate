@@ -4,15 +4,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from silverestimate.infrastructure.item_cache import ItemCacheController
 from silverestimate.persistence import schema
 from silverestimate.persistence.database_driver import dbapi as sqlite3
-from silverestimate.persistence.estimates_repository import EstimatesRepository
+from silverestimate.persistence.errors import RefusedError, StorageError
+from silverestimate.persistence.estimates_repository import (
+    EstimatesRepository,
+    fetch_estimate_history,
+)
 from silverestimate.persistence.items_repository import (
     ItemsRepository,
-    fetch_item_catalog_page,
+    fetch_item_catalog_rows,
 )
-from silverestimate.persistence.repository_results import RepositoryFailureKind
 from silverestimate.persistence.silver_bar_command_repository import (
     SilverBarCommandRepository,
 )
@@ -34,12 +36,6 @@ class FakeDB:
         self.conn.row_factory = sqlite3.Row
         self.cursor = self.conn.cursor()
         self.logger = logging.getLogger("test")
-        self.item_cache_controller = ItemCacheController()
-        self._c_get_item_by_code = None
-        self._sql_get_item_by_code = None
-        self._c_insert_estimate_item = None
-        self._sql_insert_estimate_item = None
-        self.last_error = None
 
     def _table_exists(self, table_name: str) -> bool:
         self.cursor.execute(
@@ -79,10 +75,7 @@ def fake_db():
 
 def test_items_repository_roundtrip(fake_db):
     repo = ItemsRepository(fake_db)
-    added = repo.add_item(
-        "ITM001", "Sample Item", 92.5, "P", 10.0, tunch="92 + wastage"
-    )
-    assert added
+    repo.add_item("ITM001", "Sample Item", 92.5, "P", 10.0, tunch="92 + wastage")
     fetched = repo.get_item_by_code("ITM001")
     assert fetched["name"] == "Sample Item"
     assert fetched["tunch"] == "92 + wastage"
@@ -91,11 +84,11 @@ def test_items_repository_roundtrip(fake_db):
 def test_estimate_lookup_keeps_saved_tunch(fake_db):
     items_repo = ItemsRepository(fake_db)
     estimates_repo = EstimatesRepository(fake_db)
-    assert items_repo.add_item("REG001", "Original", 92.5, "WT", 10, tunch="91.25%")
-    assert estimates_repo.save_estimate_atomic(
+    items_repo.add_item("REG001", "Original", 92.5, "WT", 10, tunch="91.25%")
+    estimates_repo.save_estimate_atomic(
         "T-1", "2026-07-19", 75, [regular_item()], [], estimate_totals()
-    ).success
-    assert items_repo.update_item("REG001", "Changed", 80, "PC", 20, tunch="Market")
+    )
+    items_repo.update_item("REG001", "Changed", 80, "PC", 20, tunch="Market")
     assert (
         estimates_repo.get_estimate_by_voucher("T-1")["items"][0]["tunch"] == "91.25%"
     )
@@ -130,39 +123,10 @@ def test_item_catalog_keyset_pages_do_not_duplicate_rows(fake_db):
     )
     assert result == {"inserted": 4, "updated": 0, "deleted": 0, "total": 4}
 
-    first = repo.search_items_page("A", limit=2)
-    second = repo.search_items_page("A", cursor=first.next_cursor, limit=2)
-
-    assert first.total == 3
-    assert first.has_more is True
-    assert [row["code"] for row in first.items] == ["A001", "A002"]
-    assert [row["code"] for row in second.items] == ["A003"]
-    assert second.next_cursor is None
-    assert fake_db.item_cache_controller.get("B001")["name"] == "Item B001"
+    assert _codes(fake_db, "A") == ["A001", "A002", "A003"]
 
 
-def test_tunch_search_retains_keyset_pagination():
-    connection = sqlite3.connect(":memory:")
-    connection.row_factory = sqlite3.Row
-    connection.execute(
-        "CREATE TABLE items(code, name, tunch, purity, wage_type, wage_rate)"
-    )
-    connection.executemany(
-        "INSERT INTO items VALUES(?, 'Ring', '92.5 + loss', 92.5, 'WT', 10)",
-        [("A",), ("B",)],
-    )
-    first = fetch_item_catalog_page(connection.cursor(), "loss", limit=1)
-    second = fetch_item_catalog_page(
-        connection.cursor(), "loss", limit=1, page_cursor=first.next_cursor
-    )
-    assert first.total == 2 and [row["code"] for row in first.items] == ["A"]
-    assert [row["code"] for row in second.items] == ["B"]
-    assert second.next_cursor is None
-    connection.close()
-
-
-def test_estimate_history_keyset_page_reads_header_totals(fake_db):
-    repo = EstimatesRepository(fake_db)
+def test_estimate_history_reads_header_totals(fake_db):
     fake_db.cursor.executemany(
         "INSERT INTO estimates "
         "(voucher_no, voucher_no_int, date, total_gross, total_net) "
@@ -175,13 +139,10 @@ def test_estimate_history_keyset_page_reads_header_totals(fake_db):
     )
     fake_db.conn.commit()
 
-    first = repo.get_estimate_history_page(limit=2)
-    second = repo.get_estimate_history_page(cursor=first.next_cursor, limit=2)
+    history = fetch_estimate_history(fake_db.cursor)
 
-    assert first.total == 3
-    assert [row["voucher_no"] for row in first.items] == ["3", "2"]
-    assert first.items[0]["total_gross"] == 30.0
-    assert [row["voucher_no"] for row in second.items] == ["1"]
+    assert [row["voucher_no"] for row in history] == ["3", "2", "1"]
+    assert [row["total_gross"] for row in history] == [30.0, 20.0, 10.0]
 
 
 def test_schema_setup_creates_current_schema(fake_db):
@@ -248,18 +209,13 @@ def test_items_repository_returns_plain_dicts(fake_db):
     repo = ItemsRepository(fake_db)
     repo.add_item("NEW123", "New Item", 91.0, "WT", 12.0)
 
-    # simulate prior cache miss
-    fake_db.item_cache_controller.invalidate("NEW123")
-
     fetched = repo.get_item_by_code("NEW123")
     assert isinstance(fetched, dict)
     assert fetched["name"] == "New Item"
 
-    cached = fake_db.item_cache_controller.get("NEW123")
-    assert isinstance(cached, dict)
 
-    refetched = repo.get_item_by_code("NEW123")
-    assert isinstance(refetched, dict)
+def _codes(db, term):
+    return [row["code"] for row in fetch_item_catalog_rows(db.cursor, term)]
 
 
 def test_items_repository_search_matches_anywhere_with_prefix_matches_first(fake_db):
@@ -270,7 +226,7 @@ def test_items_repository_search_matches_anywhere_with_prefix_matches_first(fake
     repo.add_item("ZZ2", "Other", 91.0, "WT", 5.0, tunch="AB note")
 
     def codes(term):
-        return [row["code"] for row in repo.search_items(term)]
+        return _codes(fake_db, term)
 
     # Matches at the start come first, whichever field they are in.
     assert codes("ab") == ["ZZ1", "ZZ2", "PABC01", "ZABC99"]
@@ -284,26 +240,12 @@ def test_items_repository_search_matches_anywhere_with_prefix_matches_first(fake
     assert codes("\\") == []
 
 
-@pytest.mark.parametrize("limit", [1, 2, 3])
-def test_item_search_pages_continue_from_prefix_matches_into_the_rest(fake_db, limit):
+def test_item_search_lists_prefix_matches_by_code_and_then_the_rest(fake_db):
     repo = ItemsRepository(fake_db)
-    for code in ("AB1", "AB2", "AB3", "XAB1", "XAB2", "CAB", "OTHER"):
+    for code in ("XAB2", "AB3", "OTHER", "AB1", "CAB", "XAB1", "AB2"):
         repo.add_item(code, "Item", 91.0, "WT", 5.0)
-    expected = ["AB1", "AB2", "AB3", "CAB", "XAB1", "XAB2"]
 
-    found, cursor = [], None
-    while True:
-        page = fetch_item_catalog_page(
-            fake_db.cursor, "ab", page_cursor=cursor, limit=limit
-        )
-        assert page.total == len(expected)
-        found.extend(row["code"] for row in page.items)
-        assert all("match_rank" not in row for row in page.items)
-        if page.next_cursor is None:
-            break
-        cursor = page.next_cursor
-
-    assert found == expected
+    assert _codes(fake_db, "ab") == ["AB1", "AB2", "AB3", "CAB", "XAB1", "XAB2"]
 
 
 def test_items_repository_batch_fetch_returns_normalized_codes(fake_db):
@@ -339,7 +281,7 @@ def test_items_repository_selection_search_ranking_and_limit(fake_db):
 def test_estimates_repository_save_and_fetch(fake_db):
     repo = EstimatesRepository(fake_db)
     ItemsRepository(fake_db).add_item("ITM001", "Sample Item", 92.5, "WT", 10.0)
-    saved = repo.save_estimate_atomic(
+    repo.save_estimate_atomic(
         voucher_no="100",
         date="2025-01-01",
         silver_rate=75000.0,
@@ -365,8 +307,7 @@ def test_estimates_repository_save_and_fetch(fake_db):
             net_wage=100.0,
             note="Test estimate",
         ),
-    ).success
-    assert saved
+    )
     data = repo.get_estimate_by_voucher("100")
     assert data["header"]["voucher_no"] == "100"
     assert len(data["items"]) == 1
@@ -414,7 +355,7 @@ def test_estimates_repository_returns_first_estimate_date(fake_db):
 def test_estimates_repository_numeric_voucher_order_and_next_value(fake_db):
     repo = EstimatesRepository(fake_db)
     for voucher in ("2", "10", "A1"):
-        assert repo.save_estimate_atomic(
+        repo.save_estimate_atomic(
             voucher_no=voucher,
             date="2025-03-10",
             silver_rate=71000.0,
@@ -423,10 +364,9 @@ def test_estimates_repository_numeric_voucher_order_and_next_value(fake_db):
             totals=estimate_totals(
                 total_gross=0.0, total_net=0.0, net_fine=0.0, net_wage=0.0
             ),
-        ).success
+        )
 
-    headers = repo.get_estimate_history_page(limit=10).items
-    ordered = [row["voucher_no"] for row in headers]
+    ordered = [row["voucher_no"] for row in fetch_estimate_history(fake_db.cursor)]
     assert ordered[:2] == ["10", "2"]
     assert ordered[-1] == "A1"
     assert repo.generate_voucher_no() == "11"
@@ -437,7 +377,7 @@ def test_estimates_repository_generate_voucher_falls_back_when_only_non_numeric(
 ):
     repo = EstimatesRepository(fake_db)
     for voucher in ("A-10", "B-20"):
-        assert repo.save_estimate_atomic(
+        repo.save_estimate_atomic(
             voucher_no=voucher,
             date="2025-03-10",
             silver_rate=71000.0,
@@ -446,7 +386,7 @@ def test_estimates_repository_generate_voucher_falls_back_when_only_non_numeric(
             totals=estimate_totals(
                 total_gross=0.0, total_net=0.0, net_fine=0.0, net_wage=0.0
             ),
-        ).success
+        )
     assert repo.generate_voucher_no() == "1"
 
 
@@ -465,17 +405,15 @@ def test_save_estimate_reports_missing_item_code(fake_db):
         fine=0.9,
     )
     totals = estimate_totals(total_gross=1.0, total_net=1.0, net_fine=0.9, net_wage=0.0)
-    saved = repo.save_estimate_atomic(
-        voucher_no="404",
-        date="2025-01-05",
-        silver_rate=71000.0,
-        regular_items=[missing_item],
-        return_items=[],
-        totals=totals,
-    ).success
-    assert not saved
-    assert fake_db.last_error is not None
-    assert "MISSING001" in fake_db.last_error
+    with pytest.raises(RefusedError, match="MISSING001"):
+        repo.save_estimate_atomic(
+            voucher_no="404",
+            date="2025-01-05",
+            silver_rate=71000.0,
+            regular_items=[missing_item],
+            return_items=[],
+            totals=totals,
+        )
 
 
 def test_silver_bar_query_unassigned_only_filter(fake_db):
@@ -484,7 +422,7 @@ def test_silver_bar_query_unassigned_only_filter(fake_db):
 
     free_bar = insert_silver_bar(fake_db, "U1", 11.0, 99.0)
     assigned_bar = insert_silver_bar(fake_db, "U2", 12.0, 99.0)
-    assert commands.add_bars_to_list([assigned_bar], note="Filter List").succeeded
+    commands.add_bars_to_list([assigned_bar], note="Filter List")
 
     all_rows = queries.get_silver_bars()
     assert {row["bar_id"] for row in all_rows} == {free_bar, assigned_bar}
@@ -497,11 +435,9 @@ def test_silver_bar_repository_reactivates_an_issued_list(fake_db):
     commands = SilverBarCommandRepository(fake_db)
     first_bar = insert_silver_bar(fake_db, "ISSUE1", 7.5, 99.0)
     second_bar = insert_silver_bar(fake_db, "ISSUE2", 8.5, 98.0)
-    snapshot = commands.add_bars_to_list(
-        [first_bar, second_bar], note="Issued List"
-    ).unwrap()
+    snapshot = commands.add_bars_to_list([first_bar, second_bar], note="Issued List")
     list_id = snapshot.list_id
-    commands.issue_printed_list(list_id, snapshot.signature).unwrap()
+    commands.issue_printed_list(list_id, snapshot.signature)
 
     def list_state():
         issued = fake_db.conn.execute(
@@ -519,11 +455,10 @@ def test_silver_bar_repository_reactivates_an_issued_list(fake_db):
     assert issued_date is not None
     assert statuses == {"Issued"}
 
-    assert commands.reactivate_list(list_id).succeeded
+    commands.reactivate_list(list_id)
     assert list_state() == (None, {"Assigned"})
-    again = commands.reactivate_list(list_id)
-    assert again.failure.kind == RepositoryFailureKind.CONFLICT
-    assert again.failure.message
+    with pytest.raises(RefusedError, match="."):
+        commands.reactivate_list(list_id)
 
 
 def test_estimate_repository_load_preserves_item_types(fake_db):
@@ -577,15 +512,14 @@ def test_estimate_repository_load_preserves_item_types(fake_db):
         note="Test persistence",
     )
 
-    saved = repo.save_estimate_atomic(
+    repo.save_estimate_atomic(
         voucher_no=voucher,
         date="2025-03-01",
         silver_rate=68000.0,
         regular_items=[regular_payload],
         return_items=[return_payload, bar_payload],
         totals=totals,
-    ).success
-    assert saved
+    )
 
     loaded = repo.get_estimate_by_voucher(voucher)
     assert loaded is not None
@@ -607,41 +541,87 @@ def test_estimate_repository_load_preserves_item_types(fake_db):
     assert items["BAR001"]["fine"] == pytest.approx(4.995)
 
 
-def test_silver_bar_repository_handles_missing_database_runtime() -> None:
+BAR = {
+    "code": "BAR001",
+    "name": "Bar",
+    "purity": 99.0,
+    "wage_type": "WT",
+    "wage_rate": 0.0,
+}
+STORAGE_CALLS = {
+    "find item": lambda db: ItemsRepository(db).get_item_by_code("REG001"),
+    "find items": lambda db: ItemsRepository(db).get_items_by_codes(["REG001"]),
+    "pick item": lambda db: ItemsRepository(db).search_items_for_selection("REG"),
+    "add item": lambda db: ItemsRepository(db).add_item("A", "A", 90, "WT", 1),
+    "update item": lambda db: ItemsRepository(db).update_item("A", "A", 90, "WT", 1),
+    "delete item": lambda db: ItemsRepository(db).delete_item("A"),
+    "import items": lambda db: ItemsRepository(db).upsert_item_catalog([BAR]),
+    "next number": lambda db: EstimatesRepository(db).generate_voucher_no(),
+    "find estimate": lambda db: EstimatesRepository(db).get_estimate_by_voucher("1"),
+    "estimate exists": lambda db: EstimatesRepository(db).estimate_exists("1"),
+    "first date": lambda db: EstimatesRepository(db).get_first_estimate_date(),
+    "save estimate": lambda db: EstimatesRepository(db).save_estimate_atomic(
+        "1", "2026-09-05", 75, [regular_item()], [], estimate_totals()
+    ),
+    "delete estimate": lambda db: EstimatesRepository(db).delete_single_estimate("1"),
+    "delete estimates": lambda db: EstimatesRepository(db).delete_all_estimates(),
+    "read bars": lambda db: SilverBarQueryRepository(db).get_silver_bars(),
+    "read list": lambda db: SilverBarQueryRepository(db).get_list_snapshot(1),
+    "add to list": lambda db: SilverBarCommandRepository(db).add_bars_to_list([1]),
+    "reopen list": lambda db: SilverBarCommandRepository(db).reactivate_list(1),
+}
+
+
+@pytest.mark.parametrize("call", STORAGE_CALLS.values(), ids=STORAGE_CALLS)
+def test_a_closed_database_is_never_an_empty_answer(call) -> None:
     db = SimpleNamespace(
-        conn=None,
-        cursor=None,
-        logger=logging.getLogger("test.silver-bars.missing-db"),
+        conn=None, cursor=None, logger=logging.getLogger("test.missing-db")
     )
-    commands = SilverBarCommandRepository(db)
-    queries = SilverBarQueryRepository(db)
 
-    assert commands.reactivate_list(1).failure.kind == RepositoryFailureKind.STORAGE
-    # "No bars" would read as an answer; there was nothing to ask.
-    with pytest.raises(RuntimeError, match="No database connection"):
-        queries.get_silver_bars()
-    assert commands.delete_bars_for_estimate("1") == (0, set())
-    assert commands.cleanup_empty_lists([1]) is None
+    with pytest.raises(StorageError, match="The database is not open"):
+        call(db)
 
 
-def test_silver_bar_repository_storage_errors_are_not_empty_answers(fake_db) -> None:
-    class ErrorCursor:
-        rowcount = 0
-        lastrowid = None
+class _BrokenDatabase:
+    """Every statement fails, as on a disk that stopped answering."""
 
-        def execute(self, *_args, **_kwargs):
-            raise sqlite3.OperationalError("injected storage fault")
+    in_transaction = False
 
-        def executemany(self, *_args, **_kwargs):
-            raise sqlite3.OperationalError("injected storage fault")
+    def execute(self, *_args, **_kwargs):
+        raise sqlite3.OperationalError("injected storage fault")
 
-    fake_db.cursor = ErrorCursor()
-    commands = SilverBarCommandRepository(fake_db)
-    queries = SilverBarQueryRepository(fake_db)
+    executemany = execute
 
-    assert commands.reactivate_list(1).failure
-    with pytest.raises(sqlite3.OperationalError, match="injected storage fault"):
-        queries.get_silver_bars()
-    with pytest.raises(sqlite3.OperationalError, match="injected storage fault"):
-        commands.delete_bars_for_estimate("1")
-    assert commands.cleanup_empty_lists([1]) is None
+    def rollback(self):
+        raise AssertionError("There was no transaction of ours to roll back.")
+
+
+@pytest.mark.parametrize("call", STORAGE_CALLS.values(), ids=STORAGE_CALLS)
+def test_a_failing_database_is_never_an_empty_answer(call, caplog) -> None:
+    broken = _BrokenDatabase()
+    db = SimpleNamespace(
+        conn=broken, cursor=broken, logger=logging.getLogger("test.broken-db")
+    )
+
+    with pytest.raises(StorageError, match="injected storage fault") as failure:
+        call(db)
+
+    assert not isinstance(failure.value, RefusedError)
+    assert isinstance(failure.value.__cause__, sqlite3.OperationalError)
+    assert "injected storage fault" in caplog.text
+
+
+def test_missing_records_are_told_apart_from_failures(fake_db) -> None:
+    items, estimates = ItemsRepository(fake_db), EstimatesRepository(fake_db)
+
+    assert items.get_item_by_code("NONE") is None
+    assert items.get_items_by_codes(["NONE"]) == {}
+    assert estimates.get_estimate_by_voucher("404") is None
+    assert estimates.estimate_exists("404") is False
+    with pytest.raises(RefusedError, match="was not found"):
+        items.update_item("NONE", "None", 90, "WT", 1)
+    with pytest.raises(RefusedError, match="was not found"):
+        items.delete_item("NONE")
+    with pytest.raises(RefusedError, match="was not found"):
+        estimates.delete_single_estimate("404")
+    assert not fake_db.conn.in_transaction

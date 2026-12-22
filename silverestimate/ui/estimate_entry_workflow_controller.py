@@ -26,6 +26,7 @@ from silverestimate.domain.estimate_entry import (
     LoadedEstimate,
 )
 from silverestimate.domain.numeric_policy import MONEY_PLACES, WEIGHT_PLACES
+from silverestimate.persistence.errors import StorageError
 from silverestimate.services.estimate_entry_persistence import (
     EstimateEntryPersistenceService,
     SaveValidationError,
@@ -36,11 +37,11 @@ from .estimate_entry_logic.constants import COL_CODE, COL_GROSS
 from .estimate_entry_theme import refresh_widget_style
 from .item_selection_dialog import ItemSelectionDialog
 from .message_dialogs import ask, ask_save_discard, with_details
-from .preview_build_worker import PreviewBuildController
 from .themed_controls import ThemedDoubleSpinBox
 
 if TYPE_CHECKING:
     from .estimate_entry import EstimateEntryWidget
+    from .print_manager import PrintManager, PrintPayload
 
 
 # Pairs with Ctrl+D (delete row). Ctrl+Z belongs to the open cell editor.
@@ -52,12 +53,22 @@ class EstimateEntryWorkflowController:
 
     def __init__(self, host: EstimateEntryWidget) -> None:
         self.host = host
-        self._preview_builder: PreviewBuildController | None = None
+        # Opens the preview a moment later, so that a save can finish and clear
+        # the form behind it. Only the last request of a burst opens one.
+        self.preview_timer = QTimer(host)
+        self.preview_timer.setSingleShot(True)
+        self.preview_timer.timeout.connect(self._show_preview)
+        self._preview: tuple[PrintManager, PrintPayload] | None = None
         self._deleted_rows: list[tuple[int, EstimateEntryRowState]] = []
 
     def _commit_entry_editor(self) -> bool:
         if self.host.item_table.commit_active_editor():
-            return True
+            failure = self.host.table_controller.take_lookup_failure()
+            if failure is None:
+                return True
+            # The line is back to what it was, which is not what was typed.
+            self.host._notify(failure, 5000, level="error")
+            return False
         self.host._notify(
             "Finish or correct the highlighted cell first.", 5000, level="warning"
         )
@@ -211,10 +222,11 @@ class EstimateEntryWorkflowController:
                 self.host._set_unsaved(False, force=True)
                 if not continue_editing:
                     self.print_estimate()
-                    self.clear_form(confirm=False)
                     # No message box: a brief toast names the saved voucher
-                    # while the preview opens and the form clears.
+                    # while the preview opens and the form clears. A problem
+                    # with the next number takes its place.
                     self.host._notify(outcome.message, 5000)
+                    self.clear_form(confirm=False)
                 return True
             else:
                 message = outcome.message
@@ -369,7 +381,8 @@ class EstimateEntryWorkflowController:
             return True
         if reply != "save":
             return False
-        if save_voucher:
+        if save_voucher is not None:
+            # Without a number yet, saving asks for one; the typed one is another's.
             self.host.set_voucher_number(save_voucher)
         return self.save_estimate(continue_editing=True)
 
@@ -420,38 +433,39 @@ class EstimateEntryWorkflowController:
         if not voucher_no:
             return
 
-        if (
-            confirm_estimate_deletion(
-                self._parent_widget(), voucher_no, self._estimate_summary()
-            )
-            and self.host.presenter
+        if not self.host.presenter or not confirm_estimate_deletion(
+            self._parent_widget(), voucher_no, self._estimate_summary()
         ):
-            if self.host.presenter.delete_estimate(voucher_no):
-                self.host._notify(f"Estimate {voucher_no} deleted.", 3000)
-                self.clear_form(confirm=False)
-            else:
-                QMessageBox.warning(
-                    self._parent_widget(),
-                    "Estimate Not Deleted",
-                    with_details(
-                        f"Estimate {voucher_no} could not be deleted.",
-                        getattr(self.host.db_manager, "last_error", None),
-                    ),
-                )
+            return
+        try:
+            self.host.presenter.delete_estimate(voucher_no)
+        except StorageError as exc:
+            QMessageBox.warning(
+                self._parent_widget(),
+                "Estimate Not Deleted",
+                with_details(f"Estimate {voucher_no} could not be deleted.", exc),
+            )
+            return
+        self.host._notify(f"Estimate {voucher_no} deleted.", 3000)
+        self.clear_form(confirm=False)
 
     def print_estimate(self):
+        if self.preview_timer.isActive():
+            # A preview is about to open; after a save the form is empty by now.
+            return
         if not self._commit_entry_editor():
             return
-        from silverestimate.ui.print_manager import PrintManager
+        # Loaded with the first print, which keeps the start of the app quick.
+        from .print_manager import PrintManager
 
         voucher_no = self.host.voucher_edit.text().strip()
         if not voucher_no:
             return
 
-        current_font = getattr(self.host.main_window, "print_font", None)
-        pm = PrintManager(self.host.db_manager, print_font=current_font)
         try:
-            estimate_data = self._build_current_estimate_preview_data(voucher_no)
+            data = self._build_current_estimate_preview_data(voucher_no)
+            manager = PrintManager()
+            self._preview = manager, manager.estimate_payload(data)
         except SaveValidationError as exc:
             QMessageBox.warning(
                 self._parent_widget(), "Check the Estimate Rows", str(exc)
@@ -482,35 +496,13 @@ class EstimateEntryWorkflowController:
             )
             return
 
-        self.host._status("Preparing print preview...", 2000)
-        self._start_estimate_print_preview_build(
-            print_manager=pm,
-            voucher_no=voucher_no,
-            estimate_data=estimate_data,
-        )
+        self.preview_timer.start()
 
-    def _start_estimate_print_preview_build(
-        self, *, print_manager, voucher_no: str, estimate_data
-    ) -> None:
-        if self._preview_builder is None:
-            self._preview_builder = PreviewBuildController(self.host, modal=True)
-        self._preview_builder.start(
-            lambda: print_manager.build_estimate_preview_payload(
-                voucher_no, estimate_data=estimate_data
-            ),
-            on_ready=lambda payload: print_manager.show_preview(
-                payload, parent_widget=self.host
-            ),
-            on_error=lambda message: QMessageBox.critical(
-                self.host, "Print Error", f"Error preparing print preview: {message}"
-            ),
-            empty_message="Could not prepare the estimate print preview.",
-        )
-
-    def shutdown_print_previews(self) -> None:
-        if self._preview_builder is not None:
-            self._preview_builder.shutdown()
-            self._preview_builder = None
+    def _show_preview(self) -> None:
+        assert self._preview is not None
+        manager, payload = self._preview
+        self._preview = None
+        manager.show_preview(payload, self.host)
 
     def clear_form(self, confirm: bool = True):
         if confirm and not self._confirm_unsaved("starting a new estimate"):
@@ -639,9 +631,7 @@ class EstimateEntryWorkflowController:
         from silverestimate.ui.estimate_history import EstimateHistoryDialog
 
         dialog = EstimateHistoryDialog(
-            self.host.db_manager,
-            main_window_ref=self.host.main_window,
-            parent=self._parent_widget(),
+            self.host.db_manager, parent=self._parent_widget()
         )
         try:
             voucher = (
@@ -872,12 +862,7 @@ class EstimateEntryWorkflowController:
         ]
         catalog_items: dict[str, dict] = {}
         try:
-            getter = getattr(self.host.db_manager, "get_items_by_codes", None)
-            if callable(getter):
-                catalog_items = {
-                    str(code or "").strip().upper(): dict(row or {})
-                    for code, row in dict(getter(item_codes) or {}).items()
-                }
+            catalog_items = self.host.db_manager.get_items_by_codes(item_codes)
         except Exception as exc:
             self.host.logger.warning(
                 "Could not resolve current Tunch values for preview: %s",

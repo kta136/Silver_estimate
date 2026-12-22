@@ -24,9 +24,6 @@ class _DbStub:
         self.imported_items = None
         self.replace_existing = None
 
-    def get_all_items(self):
-        return list(self._rows)
-
     def upsert_item_catalog(self, items, *, replace_existing=False):
         self.imported_items = list(items)
         self.replace_existing = replace_existing
@@ -48,7 +45,7 @@ def test_export_item_catalog_writes_native_backup_file(tmp_path):
     )
     path = tmp_path / "catalog.seitems.json"
 
-    count = export_item_catalog_rows(db.get_all_items(), str(path))
+    count = export_item_catalog_rows(db._rows, str(path))
 
     assert count == 1
     payload = json.loads(path.read_text(encoding="utf-8"))

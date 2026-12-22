@@ -9,7 +9,7 @@ def seed_workspace_db(tmp_path):
     db = DatabaseManager(
         str(tmp_path / "bars.db"), "test-pass", device_secret=b"K" * 32
     )
-    assert db.add_item("BAR001", "Silver", 99, "WT", 0)
+    db.add_item("BAR001", "Silver", 99, "WT", 0)
     values = [
         (40, 99.9),
         (40, 98.5),
@@ -29,9 +29,7 @@ def seed_workspace_db(tmp_path):
         )
         for i, (weight, purity) in enumerate(values)
     ]
-    assert db.save_estimate_atomic(
-        "1", "2026-10-04", 100, [], items, estimate_totals()
-    ).success
+    db.save_estimate_atomic("1", "2026-10-04", 100, [], items, estimate_totals())
     return db
 
 

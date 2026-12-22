@@ -52,13 +52,11 @@ Cursor: TypeAlias = Any
 
 if dbapi is not None:
     Row = dbapi.Row
-    Error = dbapi.Error
     DatabaseError = dbapi.DatabaseError
     IntegrityError = dbapi.IntegrityError
     OperationalError = dbapi.OperationalError
 else:  # Import-safe aliases allow startup to report a typed package failure.
     Row = Any
-    Error = Exception
     DatabaseError = Exception
     IntegrityError = Exception
     OperationalError = Exception
@@ -381,7 +379,6 @@ __all__ = [
     "DatabaseError",
     "DriverIdentity",
     "DriverUnavailableError",
-    "Error",
     "IntegrityError",
     "MaintenanceBusyError",
     "OperationalError",

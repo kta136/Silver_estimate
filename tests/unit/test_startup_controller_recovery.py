@@ -11,29 +11,22 @@ from silverestimate.security.credential_store import CredentialStoreError
 from silverestimate.services.auth_service import AuthenticationResult
 
 
+def _never(*_args, **_kwargs):
+    raise AssertionError("The database must stay closed.")
+
+
 def test_authenticate_cancelled_skips_database_initialization(monkeypatch):
-    calls = {"db_init": 0}
-
-    class StubDatabaseManager:
-        def __init__(self, *args, **kwargs):
-            calls["db_init"] += 1
-
     monkeypatch.setattr(startup_module, "run_authentication", lambda *_a, **_k: None)
-    monkeypatch.setattr(startup_module, "DatabaseManager", StubDatabaseManager)
+    monkeypatch.setattr(StartupController, "_initialize_database", _never)
 
     controller = StartupController(logger=logging.getLogger("test-startup-cancel"))
     result = controller.authenticate_and_prepare()
 
     assert result.status == StartupStatus.CANCELLED
-    assert calls["db_init"] == 0
 
 
 def test_authenticate_wipe_skips_database_initialization(monkeypatch):
-    calls = {"wipe": 0, "db_init": 0}
-
-    class StubDatabaseManager:
-        def __init__(self, *args, **kwargs):
-            calls["db_init"] += 1
+    calls = {"wipe": 0}
 
     def _wipe(**kwargs):
         calls["wipe"] += 1
@@ -45,14 +38,13 @@ def test_authenticate_wipe_skips_database_initialization(monkeypatch):
         lambda *_a, **_k: AuthenticationResult(wipe_requested=True, silent=False),
     )
     monkeypatch.setattr(startup_module, "perform_data_wipe", _wipe)
-    monkeypatch.setattr(startup_module, "DatabaseManager", StubDatabaseManager)
+    monkeypatch.setattr(StartupController, "_initialize_database", _never)
 
     controller = StartupController(logger=logging.getLogger("test-startup-wipe"))
     result = controller.authenticate_and_prepare()
 
     assert result.status == StartupStatus.WIPED
     assert calls["wipe"] == 1
-    assert calls["db_init"] == 0
 
 
 def test_device_binding_refuses_existing_bound_database_without_local_secret(

@@ -21,9 +21,8 @@ from PySide6.QtWidgets import (
 
 from silverestimate.infrastructure import logger as application_logger
 from silverestimate.infrastructure.settings import (
+    ApplicationSettings,
     SettingsKey,
-    SettingsStore,
-    as_settings_store,
 )
 
 from .display_formatting import count_label
@@ -45,8 +44,8 @@ class LoggingSettingsState:
 class SettingsLoggingController:
     """Load, validate, persist, and apply logging preferences."""
 
-    def __init__(self, settings: SettingsStore) -> None:
-        self._settings = as_settings_store(settings)
+    def __init__(self, settings: ApplicationSettings) -> None:
+        self._settings = settings
 
     def load_state(self) -> LoggingSettingsState:
         level = self._settings.get_text(

@@ -13,7 +13,7 @@ def report_database(tmp_path):
     )
     try:
         for code in ("REG001", "OTHER", "BAR001"):
-            assert db.add_item(code, code, 125.5, "WT", 0)
+            db.add_item(code, code, 125.5, "WT", 0)
         save_report_estimate(
             db,
             "1",
@@ -75,7 +75,7 @@ def save_report_estimate(db, voucher, date, regular, returns=()):
     # The save API receives silver-bar lines in its deductions collection.
     bars = [item for item in regular if item.get("is_silver_bar")]
     sales = [item for item in regular if not item.get("is_silver_bar")]
-    result = db.save_estimate_atomic(
+    db.save_estimate_atomic(
         voucher,
         date,
         100,
@@ -84,4 +84,3 @@ def save_report_estimate(db, voucher, date, regular, returns=()):
         estimate_totals(last_balance_silver=999, last_balance_amount=888),
         original_voucher_no=voucher if db.estimate_exists(voucher) else None,
     )
-    assert result.success, result.error_detail

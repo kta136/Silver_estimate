@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
+from silverestimate.domain.estimate_save import EstimateSaveResult
 from silverestimate.domain.estimate_validation import finite_number
 from silverestimate.domain.numeric_policy import fine_weight
 from silverestimate.persistence.database_driver import Cursor
@@ -15,19 +16,6 @@ from silverestimate.persistence.silver_bar_query_repository import (
     SilverBarRepositoryBase,
 )
 from silverestimate.persistence.voucher_deletion_repository import BAR_WAS_ISSUED_SQL
-
-
-@dataclass(frozen=True)
-class SilverBarSyncResult:
-    added: int
-    failed: int
-    updated: int = 0
-    removed: int = 0
-    error_detail: str | None = None
-
-    @property
-    def succeeded(self) -> bool:
-        return self.failed == 0
 
 
 @dataclass(frozen=True)
@@ -201,7 +189,7 @@ class SilverBarSynchronizationRepository(SilverBarRepositoryBase):
     @staticmethod
     def apply(
         cursor: Cursor, voucher_no: str, plan: BarReconciliationPlan
-    ) -> SilverBarSyncResult:
+    ) -> EstimateSaveResult:
         """Apply a validated plan without starting or committing a transaction."""
         if plan.links:
             cursor.executemany(
@@ -242,12 +230,11 @@ class SilverBarSynchronizationRepository(SilverBarRepositoryBase):
                     for bar in plan.inserts
                 ],
             )
-        return SilverBarSyncResult(
-            len(plan.inserts),
-            0,
-            len(plan.updates) + len(plan.links),
-            len(plan.removals),
+        return EstimateSaveResult(
+            bars_added=len(plan.inserts),
+            bars_updated=len(plan.updates) + len(plan.links),
+            bars_removed=len(plan.removals),
         )
 
 
-__all__ = ["SilverBarSynchronizationRepository", "SilverBarSyncResult"]
+__all__ = ["SilverBarSynchronizationRepository"]

@@ -108,18 +108,13 @@ Record failures with the exact steps, expected result and a screenshot or printe
 sample. Use synthetic data in any shared screenshot.
 
 
-## History and catalog pagination
+## History and catalog lists
 
-- Use enough disposable records to span pages. Select a non-first row, sort a
-  column, then Load more. The selected voucher/item/bar must remain the same.
-- Confirm new rows follow the chosen sort among loaded records and header help
-  explains that filters search the full database while sorting affects loaded rows.
-- Change the filter and verify the page sequence restarts. First-page totals may
-  be exact; after Load more the display reports loaded rows.
+- Use more than 1,000 disposable records. The count matches the number stored, and
+  scrolling reaches the last one.
+- Select a row far down the list and sort a column. The same voucher, item or bar
+  stays selected, and the highest or lowest value of all records comes first.
 - Check dates across month/year boundaries and vouchers such as 2, 02, 10 and A1.
-- With more than 20,000 matches, confirm the display stops at the stated cap and
-  reports the limit. Narrow History/catalog/availability filters to inspect other
-  records; verify no stored data is changed by paging or sorting.
 
 
 ### Encrypted backup and restore responsiveness

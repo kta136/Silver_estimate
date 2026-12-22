@@ -3,6 +3,7 @@ import json
 import pytest
 
 from silverestimate.domain.item_validation import ItemValidationError, validate_item
+from silverestimate.persistence.errors import RefusedError
 from silverestimate.services import item_catalog_transfer as catalog
 
 
@@ -82,11 +83,10 @@ def test_import_reports_why_referenced_catalog_replacement_was_blocked(tmp_path)
 
     path = tmp_path / "catalog.json"
     catalog.export_item_catalog_rows([_item()], str(path))
-    db = SimpleNamespace(
-        upsert_item_catalog=lambda *args, **kwargs: None,
-        last_error="Cannot remove A: used by saved estimates.",
-    )
-    with pytest.raises(
-        catalog.ItemCatalogTransferError, match="used by saved estimates"
-    ):
+
+    def refuse(*_args, **_kwargs):
+        raise RefusedError("Cannot remove A: used by saved estimates.")
+
+    db = SimpleNamespace(upsert_item_catalog=refuse)
+    with pytest.raises(RefusedError, match="used by saved estimates"):
         catalog.import_item_catalog(db, str(path), replace_existing=True)

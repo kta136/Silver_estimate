@@ -26,10 +26,6 @@ class _StubEstimateRepo:
     def __init__(self):
         self.calls = []
 
-    def get_estimate_history_page(self, **kwargs):
-        self.calls.append(("get_estimate_history_page", kwargs))
-        return [{"voucher_no": "100"}]
-
     def get_first_estimate_date(self):
         self.calls.append(("get_first_estimate_date", ()))
         return "2025-01-01"
@@ -53,26 +49,15 @@ class _StubSilverBarQueryRepo:
         return ["bars"]
 
 
-class _StubItemCacheController:
-    def __init__(self):
-        self.calls = []
-
-    def start_preload(self, temp_db_path):
-        self.calls.append(temp_db_path)
-
-
 class _FacadeHarness(DatabaseRepositoryFacadeMixin):
     def __init__(self):
         self.items_repo = _StubItemRepo()
         self.estimates_repo = _StubEstimateRepo()
         self.silver_bar_command_repo = _StubSilverBarCommandRepo()
         self.silver_bar_query_repo = _StubSilverBarQueryRepo()
-        self._item_cache_controller = _StubItemCacheController()
-        self.open_read_connection = lambda: object()
-        self.last_error = "existing"
 
 
-def test_item_facade_delegates_and_preload_uses_keyed_connection_factory():
+def test_item_facade_delegates():
     facade = _FacadeHarness()
 
     assert facade.add_item("ITM001", "Sample", 92.5, "WT", 10.0) == "added"
@@ -86,38 +71,19 @@ def test_item_facade_delegates_and_preload_uses_keyed_connection_factory():
         "ITM001": {"code": "ITM001"},
         "ITM002": {"code": "ITM002"},
     }
-    facade.start_preload_item_cache()
 
     assert facade.items_repo.calls == [
         ("add_item", ("ITM001", "Sample", 92.5, "WT", 10.0)),
         ("upsert_item_catalog", ({"code": "ITM001"},), True),
         ("get_items_by_codes", ("ITM001", "ITM002")),
     ]
-    assert facade._item_cache_controller.calls == [facade.open_read_connection]
 
 
-def test_estimate_facade_delegates_history_page_lookup():
+def test_estimate_facade_delegates_first_date_lookup():
     facade = _FacadeHarness()
 
     assert facade.get_first_estimate_date() == "2025-01-01"
-    assert facade.get_estimate_history_page(
-        date_from="2025-01-01",
-        date_to="2025-01-31",
-        voucher_search="10",
-    ) == [{"voucher_no": "100"}]
-    assert facade.estimates_repo.calls == [
-        ("get_first_estimate_date", ()),
-        (
-            "get_estimate_history_page",
-            {
-                "date_from": "2025-01-01",
-                "date_to": "2025-01-31",
-                "voucher_search": "10",
-                "cursor": None,
-                "limit": 500,
-            },
-        ),
-    ]
+    assert facade.estimates_repo.calls == [("get_first_estimate_date", ())]
 
 
 def test_silver_bar_facade_delegates_keyword_arguments():

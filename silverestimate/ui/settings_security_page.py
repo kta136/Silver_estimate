@@ -52,7 +52,7 @@ class SettingsSecurityController:
             return run_database_maintenance(
                 database,
                 lambda worker: PasswordChangeService(
-                    default_password_change_actions(lambda: worker)
+                    default_password_change_actions(worker)
                 ).change_passwords(request),
                 "Changing Passwords",
                 parent,

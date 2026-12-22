@@ -5,6 +5,7 @@ from copy import deepcopy
 import pytest
 
 from silverestimate.persistence.database_manager import DatabaseManager
+from silverestimate.persistence.errors import RefusedError, StorageError
 from tests.factories import estimate_totals, regular_item, return_item, silver_bar_item
 
 
@@ -14,7 +15,7 @@ def inventory_db(tmp_path):
         str(tmp_path / "inventory.db"), "test-pass", device_secret=b"I" * 32
     )
     for code in ("REG001", "RET001", "BAR001"):
-        assert db.add_item(code, code, 99, "WT", 0)
+        db.add_item(code, code, 99, "WT", 0)
     assert db.conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     yield db
     db.close()
@@ -56,6 +57,33 @@ def _snapshot(db):
     }
 
 
+def test_an_estimate_is_read_as_it_is_at_one_moment(inventory_db):
+    db = inventory_db
+    _save(db, [_bar()], note="Before")
+    other, _ = db._broker.open_writer()
+
+    def change_between_the_two_reads(sql):
+        if "FROM estimate_items" in sql:
+            db.conn.set_trace_callback(None)
+            other.execute("UPDATE estimates SET note = 'After'")
+            other.execute("UPDATE estimate_items SET item_name = 'After'")
+            other.commit()
+
+    db.conn.set_trace_callback(change_between_the_two_reads)
+    try:
+        during = db.get_estimate_by_voucher("1")
+        after = db.get_estimate_by_voucher("1")
+    finally:
+        db.conn.set_trace_callback(None)
+        other.close()
+
+    assert during["header"]["note"] == "Before"
+    assert all(item["item_name"] != "After" for item in during["items"])
+    assert after["header"]["note"] == "After"
+    assert {item["item_name"] for item in after["items"]} == {"After"}
+    assert not db.conn.in_transaction
+
+
 def _bars(db):
     return {
         row["source_line_key"]: dict(row)
@@ -64,12 +92,12 @@ def _bars(db):
 
 
 def _protect(db, bar_id, state):
-    snapshot = db.add_bars_to_list([bar_id], note="Lifecycle").unwrap()
+    snapshot = db.add_bars_to_list([bar_id], note="Lifecycle")
     if state in ("issued", "returned"):
-        db.issue_printed_list(snapshot.list_id, snapshot.signature).unwrap()
+        db.issue_printed_list(snapshot.list_id, snapshot.signature)
     if state == "returned":
-        assert db.reactivate_silver_bar_list(snapshot.list_id).succeeded
-        db.remove_list_bars(snapshot.list_id, [bar_id]).unwrap()
+        db.reactivate_silver_bar_list(snapshot.list_id)
+        db.remove_list_bars(snapshot.list_id, [bar_id])
 
 
 def test_single_commit_inserts_updates_reorders_and_removes_unused_bars(inventory_db):
@@ -80,14 +108,14 @@ def test_single_commit_inserts_updates_reorders_and_removes_unused_bars(inventor
         first = _save(db, [_bar(), _bar("bar-b", 7)])
     finally:
         db.conn.set_trace_callback(None)
-    assert first.success and first.bars_added == 2
+    assert first.bars_added == 2
     assert [sql for sql in statements if sql in ("BEGIN IMMEDIATE", "COMMIT")] == [
         "BEGIN IMMEDIATE",
         "COMMIT",
     ]
     original = _bars(db)
     changed = _save(db, [_bar("bar-b", 8), _bar()], note="Reordered")
-    assert changed.success and changed.bars_updated == 1
+    assert changed.bars_updated == 1
     rows = _bars(db)
     for key in original:
         assert rows[key]["bar_id"] == original[key]["bar_id"]
@@ -95,9 +123,9 @@ def test_single_commit_inserts_updates_reorders_and_removes_unused_bars(inventor
     assert rows["bar-b"]["weight"] == 8
     assert rows["bar-b"]["fine_weight"] == pytest.approx(7.92)
     unchanged = _save(db, [_bar(), _bar("bar-b", 8)])
-    assert unchanged.success and unchanged.bars_added == unchanged.bars_updated == 0
+    assert unchanged.bars_added == unchanged.bars_updated == 0
     removed = _save(db, [])
-    assert removed.success and removed.bars_removed == 2
+    assert removed.bars_removed == 2
     assert not _bars(db)
     assert (
         db.conn.execute(
@@ -114,7 +142,7 @@ def test_single_commit_inserts_updates_reorders_and_removes_unused_bars(inventor
 )
 def test_protected_bar_edits_roll_back_the_entire_estimate(inventory_db, state, change):
     db = inventory_db
-    assert _save(db, [_bar(), _bar("free", 7)]).success
+    _save(db, [_bar(), _bar("free", 7)])
     _protect(db, _bars(db)["bar-a"]["bar_id"], state)
     before = _snapshot(db)
     bar = _bar()
@@ -132,30 +160,29 @@ def test_protected_bar_edits_roll_back_the_entire_estimate(inventory_db, state, 
     desired = [_bar("free", 8), _bar("new", 11)]
     if change not in ("remove", "regular"):
         desired.append(bar)
-    result = _save(db, desired, note="Must not commit", regular=regular)
-    assert not result.success
-    assert "in a list or has been issued" in result.error_detail
-    assert result.bars_added == result.bars_updated == result.bars_removed == 0
+    with pytest.raises(RefusedError, match="in a list or has been issued"):
+        _save(db, desired, note="Must not commit", regular=regular)
     assert _snapshot(db) == before
     assert not db.conn.in_transaction
-    assert _save(db, [_bar(), _bar("free", 7)]).success
+    _save(db, [_bar(), _bar("free", 7)])
 
 
 def test_a_bar_listed_by_mistake_can_be_corrected_and_removed(inventory_db):
     db = inventory_db
-    assert _save(db, [_bar()]).success
+    _save(db, [_bar()])
     bar_id = _bars(db)["bar-a"]["bar_id"]
     _protect(db, bar_id, "assigned")
-    assert not _save(db, [_bar(weight=6)]).success
+    with pytest.raises(StorageError):
+        _save(db, [_bar(weight=6)])
 
     [listed] = db.conn.execute("SELECT list_id FROM silver_bars").fetchone()
-    db.remove_list_bars(listed, [bar_id]).unwrap()
+    db.remove_list_bars(listed, [bar_id])
     corrected = _save(db, [_bar(weight=6)])
-    assert corrected.success and corrected.bars_updated == 1
+    assert corrected.bars_updated == 1
     assert _bars(db)["bar-a"]["bar_id"] == bar_id
     assert _bars(db)["bar-a"]["weight"] == 6
     removed = _save(db, [])
-    assert removed.success and removed.bars_removed == 1
+    assert removed.bars_removed == 1
     assert not _bars(db)
 
 
@@ -166,11 +193,10 @@ def test_stock_follows_a_corrected_fine_weight_until_the_bar_is_committed(
     db = inventory_db
     wrong = _bar()
     wrong["fine"] = 1.0
-    assert _save(db, [wrong]).success
+    _save(db, [wrong])
     if state:
         _protect(db, _bars(db)["bar-a"]["bar_id"], state)
     result = _save(db, [_bar()])
-    assert result.success
     assert result.bars_updated == (0 if state else 1)
     assert _bars(db)["bar-a"]["fine_weight"] == (1.0 if state else 4.95)
 
@@ -180,14 +206,14 @@ def test_protected_bars_allow_note_and_regular_edits_without_changing_inventory(
     inventory_db, state
 ):
     db = inventory_db
-    assert _save(db, [_bar(), _bar("free", 7)]).success
+    _save(db, [_bar(), _bar("free", 7)])
     _protect(db, _bars(db)["bar-a"]["bar_id"], state)
     protected = _bars(db)["bar-a"]
     transfers = _snapshot(db)["bar_transfers"]
     result = _save(
         db, [_bar("free", 8), _bar()], note="Allowed", regular=[regular_item(gross=11)]
     )
-    assert result.success and result.bars_updated == 1
+    assert result.bars_updated == 1
     assert _bars(db)["bar-a"] == protected
     assert _snapshot(db)["bar_transfers"] == transfers
     assert db.get_estimate_by_voucher("1")["header"]["note"] == "Allowed"
@@ -198,7 +224,7 @@ def test_storage_failure_rolls_back_header_lines_inventory_and_recovers(
     inventory_db, failure
 ):
     db = inventory_db
-    assert _save(db, [_bar(), _bar("removed", 7)]).success
+    _save(db, [_bar(), _bar("removed", 7)])
     before = _snapshot(db)
     if failure == "commit":
         db.conn.execute(
@@ -212,15 +238,15 @@ def test_storage_failure_rolls_back_header_lines_inventory_and_recovers(
         db.conn.execute(f"""CREATE TRIGGER fail_inventory BEFORE {failure.upper()} ON silver_bars
             {condition} BEGIN SELECT RAISE(ABORT, 'Injected inventory failure'); END""")
     desired = [_bar(weight=6), _bar("new", 11), _bar("last", 12)]
-    result = _save(db, desired, note="Must roll back")
-    assert not result.success and result.error_detail
-    assert result.bars_added == result.bars_updated == result.bars_removed == 0
+    with pytest.raises(StorageError, match="while saving estimate") as failed:
+        _save(db, desired, note="Must roll back")
+    assert not isinstance(failed.value, RefusedError)
     assert _snapshot(db) == before
     assert not db.conn.in_transaction
     if failure == "commit":
         assert db.conn.execute("SELECT COUNT(*) FROM commit_probe").fetchone()[0] == 0
     db.conn.execute("DROP TRIGGER fail_inventory")
-    assert _save(db, desired, note="Recovered").success
+    _save(db, desired, note="Recovered")
     with db.open_read_connection() as reader:
         assert (
             reader.execute(
@@ -236,18 +262,19 @@ def test_new_estimate_inventory_failure_leaves_no_header_or_lines(inventory_db):
     before = _snapshot(db)
     db.conn.execute("""CREATE TRIGGER fail_inventory BEFORE INSERT ON silver_bars
         WHEN NEW.weight=7 BEGIN SELECT RAISE(ABORT, 'Injected insert failure'); END""")
-    result = _save(db, [_bar(), _bar("second", 7)])
-    assert not result.success
+    with pytest.raises(StorageError, match="Injected insert failure"):
+        _save(db, [_bar(), _bar("second", 7)])
     assert _snapshot(db) == before
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1])
 def test_invalid_bar_numbers_and_duplicate_keys_never_partially_save(inventory_db, bad):
     db = inventory_db
-    assert _save(db, [_bar()]).success
+    _save(db, [_bar()])
     before = _snapshot(db)
     for desired in ([_bar(), _bar("bad", bad)], [_bar(), _bar("bar-a", 7)]):
-        assert not _save(db, desired).success
+        with pytest.raises(StorageError):
+            _save(db, desired)
         assert _snapshot(db) == before
 
 
@@ -257,7 +284,7 @@ def test_legacy_bars_acquire_keys_by_unchanged_values_without_row_order_guesses(
     has_keys,
 ):
     db = inventory_db
-    assert _save(db, [_bar(), _bar("second", 7)]).success
+    _save(db, [_bar(), _bar("second", 7)])
     _protect(db, _bars(db)["bar-a"]["bar_id"], "returned")
     original_ids = {row["weight"]: row["bar_id"] for row in _bars(db).values()}
     transfers = _snapshot(db)["bar_transfers"]
@@ -272,7 +299,7 @@ def test_legacy_bars_acquire_keys_by_unchanged_values_without_row_order_guesses(
     ]
     untouched = deepcopy(payload)
     result = _save(db, payload)
-    assert result.success and result.bars_added == 0
+    assert result.bars_added == 0
     assert payload == untouched
     rows = _bars(db)
     assert all(rows)
@@ -292,7 +319,7 @@ def test_legacy_bars_acquire_keys_by_unchanged_values_without_row_order_guesses(
 )
 def test_unresolvable_legacy_links_preserve_all_records(inventory_db, case):
     db = inventory_db
-    assert _save(db, [_bar(), _bar("second", 7)]).success
+    _save(db, [_bar(), _bar("second", 7)])
     if case == "duplicate_inventory_key":
         db.conn.execute("UPDATE silver_bars SET source_line_key='bar-a'")
     else:
@@ -308,18 +335,19 @@ def test_unresolvable_legacy_links_preserve_all_records(inventory_db, case):
     )
     if case == "removed":
         desired = []
-    result = _save(db, desired)
-    assert not result.success and result.error_detail
+    with pytest.raises(RefusedError):
+        _save(db, desired)
     assert _snapshot(db) == before
 
 
 def test_failed_begin_does_not_rollback_another_callers_transaction(inventory_db):
     db = inventory_db
-    assert _save(db, [_bar()]).success
+    _save(db, [_bar()])
     db.conn.execute("BEGIN IMMEDIATE")
     db.conn.execute("UPDATE estimates SET note='Pending'")
-    result = _save(db, [_bar(weight=6)])
-    assert not result.success and db.conn.in_transaction
+    with pytest.raises(StorageError):
+        _save(db, [_bar(weight=6)])
+    assert db.conn.in_transaction
     assert db.conn.execute("SELECT note FROM estimates").fetchone()[0] == "Pending"
     db.conn.rollback()
     assert _bars(db)["bar-a"]["weight"] == 5
@@ -331,7 +359,7 @@ def test_existing_schema_gains_transfer_lookup_index_without_changing_records(
     from silverestimate.persistence.schema import run_schema_setup
 
     db = inventory_db
-    assert _save(db, [_bar()]).success
+    _save(db, [_bar()])
     _protect(db, _bars(db)["bar-a"]["bar_id"], "returned")
     before = _snapshot(db)
     version = db._check_schema_version()
@@ -343,7 +371,7 @@ def test_existing_schema_gains_transfer_lookup_index_without_changing_records(
     statements = []
     db.conn.set_trace_callback(statements.append)
     try:
-        assert _save(db, [_bar()]).success
+        _save(db, [_bar()])
     finally:
         db.conn.set_trace_callback(None)
     query = next(sql for sql in statements if "AS was_issued" in sql)

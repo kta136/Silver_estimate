@@ -27,10 +27,9 @@ indeterminate `MaintenanceProgressDialog`. Its worker runs the normal database
 constructor, including journal recovery, key derivation, schema upgrades and all
 integrity checks, then checkpoints and closes its writer. No open connection or
 cursor crosses back to Qt's GUI thread. A one-use detached manager handoff checks
-file freshness and opens a new authenticated writer on the GUI thread. Cache
-preload starts only after that attachment; pending first-run credentials are
-promoted only after successful initialization. Failed opens roll back uncommitted
-work and close the connection on its owner thread.
+file freshness and opens a new authenticated writer on the GUI thread. Pending
+first-run credentials are promoted only after successful initialization. Failed
+opens roll back uncommitted work and close the connection on its owner thread.
 
 The modal dialog cannot be dismissed while an upgrade/recovery operation is
 running. Authentication and device-secret access still run on the GUI thread,
@@ -48,12 +47,11 @@ that close from performing a last-connection WAL checkpoint on the GUI thread.
 The original manager exposes no writer during the operation; its broker blocks
 new readers, and the existing draft-recovery maintenance guard pauses writes.
 
-The worker manager has separate connection, cursor, guard and repositories. It
-shares the locked item cache, which import refreshes after committing. Password
-verification, Argon2 hashing, credential staging/promotion, rekey export,
-validation and file switching all run on the worker. Catalog file parsing,
-validation, merge/replace and cache rebuilding also run there. The existing
-transaction, snapshot-removal protections and replacement confirmation remain.
+The worker manager has separate connection, cursor, guard and repositories.
+Password verification, Argon2 hashing, credential staging/promotion, rekey
+export, validation and file switching all run on the worker. Catalog file
+parsing, validation and merge/replace also run there. The existing transaction,
+snapshot-removal protections and replacement confirmation remain.
 No database provider or widget is read by the worker; the UI captures those
 inputs first.
 
@@ -68,13 +66,10 @@ outcome is uncertain. Duplicate page/command submissions are rejected.
 ## UI and controller boundaries
 
 - `EstimateEntryWidget` is a `QWidget` that explicitly owns workflow, layout, table, and totals controllers. Application commands are explicit and the widget satisfies `EstimateEntryView` without a cast. Entry layout/table/totals/workflow controllers and recovery use a checked `EstimateEntryWidget` host; layout-created controls have concrete Qt types, and the former catch-all `__getattr__` is removed. Cross-controller calls name the target controller. Optional-member checks (`union-attr`) are enabled for this area.
-- `SilverBarDialog` provides a keyboard list workspace with immediate atomic membership changes and focused load, optimization, print, and UI controllers. Ctrl+P submits a full immutable list snapshot for printing, atomically issues that same snapshot, and resets to fresh weight entry. `SilverBarHistoryDialog` unifies active/issued lists and individual bars, using separate latest-request runners for paged list search, bar search, and full list details. Issued contents, reprinting, and reopening share one detail page. Print payload building and worker shutdown use `PreviewBuildController`; the old assignment/transfer UI and controller facade are removed.
+- `SilverBarDialog` provides a keyboard list workspace with immediate atomic membership changes and focused load, optimization, print, and UI controllers. Ctrl+P submits a full immutable list snapshot for printing, atomically issues that same snapshot, and resets to fresh weight entry. `SilverBarHistoryDialog` unifies active/issued lists and individual bars, using separate latest-request runners for list search, bar search, and full list details. Issued contents, reprinting, and reopening share one detail page. The old assignment/transfer UI and controller facade are removed.
 - `LatestRequestRunner[RequestT, ResultT]` owns one persistent worker, a monotonically increasing generation, cooperative cancellation, and at most one pending replacement request. Only the latest generation may deliver a result.
-- `PagedLoadState[RowT, CursorT]` owns only mutable page accumulation: replace/append, loaded and total counts, cursor advancement, reset, and has-more state. Item Master, Estimate History, Silver-Bar History, and Silver-Bar Management retain their own queries, cursor types, row conversion, selection and feedback.
 - SQLite background work uses a connection owned by its worker thread and a progress handler bound to the cancellation event.
-- Estimate printing uses Modern over the typed `EstimatePrintDocument`: a full-width semantic table with shared column anchors, repeated headers, and kept totals. Preview, export, and physical print paths use direct `QPainter` rendering and intentionally omit a footer. Modern is the only format, so Settings and Preview have no format selector.
-- Silver-bar list printing uses typed `SilverBarListPrintDocument` values with the same neutral Modern typography, color, table, elision, and printable-margin primitives as the estimate renderer. Its direct painter repeats report metadata, section titles, and column headings across pages, labels continued sections, avoids split rows, and keeps the total with the final rows. Estimate and silver-bar previews expose the same persistent print-font family, size, and weight control with immediate refresh. Silver-bar reports intentionally have one Modern format and no footer or page numbers.
-- `PrintPreviewDialog` is an application-owned `QDialog` containing one explicit toolbar and an embedded `QPrintPreviewWidget`. `PrintPreviewController` is only the composition root: `PrintPreviewSession` owns the current immutable payload, the toolbar/navigation and page-setup collaborators own UI mechanics, `PrintPreviewPreferences` owns persisted state, and `PrintOutputService` returns typed outcomes for atomic PDF export and physical printing. `PrintPreviewOutputController` translates those outcomes into user feedback once. Preview refreshes, export, and physical printing invoke the same typed direct painters.
+- Printing is described under [Printing](#printing).
 - `SettingsDialog` is a navigation, dirty-state, validation, apply/defaults, and accept/reject coordinator over independent appearance, live-rate, printing, data-management, logging/diagnostics, and security pages. Pages do not depend on `MainWindow`: typed controllers use narrow callbacks and database protocols, `PasswordChangeService` owns credential staging and SQLCipher rekey orchestration, and maintenance/diagnostics commands return explicit success/cancel/failure outcomes.
 - `ApplicationSettings` is the sole production `QSettings` interpreter. `SettingsKey` centralizes the schema, typed readers normalize values and enforce ranges, and ordered forward migrations advance `meta/settings_schema_version`. Production controllers never receive raw keys or Qt-shaped return values.
 - Shared display helpers keep user-facing dates in `DD/MM/YYYY` form and currency in Indian-grouped rupees across models and history dialogs.
@@ -100,30 +95,34 @@ directly and owns the save outcome; the database owns the atomic transaction.
 This is an incremental contract improvement. Native entry controllers remain
 coupled to their Qt widget, while the application save input is independent of Qt.
 Silver-bar controllers likewise use checked native-widget dependencies and explicit
-state ownership. Preview-worker reuse is implemented below; database lifecycle orchestration remains open.
+state ownership. Database lifecycle orchestration remains open.
 
-## Shared preview preparation
+## Printing
 
-Entry, Estimate History and silver-bar lists use `PreviewBuildController` from
-`ui/preview_build_worker.py`. Each screen lazily creates one persistent
-`LatestRequestRunner` on its first preview. It runs one captured-data build at a
-time, retains at most one replacement and suppresses obsolete results. No preview
-worker starts just from opening History. Per-request QThreads and callback routers
-are removed.
+Estimates and silver-bar lists go through the same five modules in `ui/`:
 
-The shared QObject owns progress and current delivery/error callbacks. Qt slots
-deliver on the GUI thread and recheck the request generation, including results
-queued before replacement or shutdown. Progress is disposed before opening preview
-or an error dialog, so a nested preview cannot accidentally clear newer progress.
-Builders receive captured data and must not touch widgets or the main database
-writer. Existing estimate/list queries still happen before submission.
+- `print_report.py` turns an estimate or a bar list into a `Report`: finished
+  text in sections, columns and final figures. It works out subtotals, the
+  decimals of each column and the grand total, and knows nothing of paper.
+- `print_painter.py` splits a report into pages and draws them. The preview, PDF
+  files, paper and the sample in Settings all use it, so they cannot differ.
+  Headings repeat on every page, a row is never split, and a total stays with its
+  last row. A report that does not fit raises `PrintLayoutError` before the print
+  starts, so no blank page comes out.
+- `print_manager.py` holds the printer, print font and Tunch choice for one print.
+  It prepares a `PrintPayload`, shows the preview, prints, and writes PDF files
+  through a temporary file. `PrintOutputOutcome` says what became of it.
+- `print_preview.py` is the preview window: Qt's preview canvas under the
+  application's own toolbar.
+- `print_page_settings.py` reads and saves the printer, paper, margins and zoom,
+  and stops a quick print whose saved printer is missing.
 
-Screen close shuts down preview delivery without blocking for document conversion;
-direct owner destruction is also handled. The runner has no Qt parent so it cannot
-be destroyed by Qt while its Python worker is still completing a pure build. It
-finishes that build, suppresses delivery and exits cooperatively. Running builds
-are not forcibly interrupted and no claim is made to cancel them mid-conversion.
-Existing Save/preview/new-estimate behavior and all output layouts are unchanged.
+Preparing a report takes a few milliseconds, so it runs directly and not on a
+worker. The entry screen captures its rows at once and opens the preview from a
+timer, after the form has been cleared for the next estimate.
+
+Only a successful print counts as printed. Saving a PDF or closing the preview
+does not issue a silver-bar list.
 
 ## Persistence
 
@@ -137,16 +136,23 @@ version, and unversioned schemas, fail closed. The silver-bar availability index
 
 Mandatory indexes are created under savepoints so every failure can be reported before the transaction rolls back. Final validation checks tables, columns, indexes, foreign keys, and schema version.
 
-Keyset pages keep result size bounded:
+Each list screen reads every matching row with one query, in the order its index
+provides. There are no pages, limits or separate counts: 30,000 estimates take under
+a second in the background, so partial loading was not worth its code. The item
+picker alone stops at 500 matches.
 
-- Items: 1,000 by normalized code and code.
-- Available/listed bars: 1,500 by `(date_added, bar_id)` or `bar_id`.
-- Estimate history: 500 headers by `(voucher_no_int, voucher_no)`.
-- Silver-bar history: 1,000 by `(date_added, bar_id)`.
+History reads stored header totals and works out each grand total in the background.
+Estimate line items are loaded only when a record is opened or printed. Catalog
+imports use bulk upserts in one transaction.
 
-History reads stored header totals. Estimate line items are loaded only when a record is opened or printed. Catalog imports use bulk upserts and replace the immutable item-cache mapping once after the transaction.
+Silver-bar persistence is owned directly by `SilverBarQueryRepository`, `SilverBarCommandRepository`, and `SilverBarSynchronizationRepository`. `DatabaseManager` lazily exposes each role.
 
-Silver-bar persistence is owned directly by `SilverBarQueryRepository`, `SilverBarCommandRepository`, and `SilverBarSynchronizationRepository`. `DatabaseManager` lazily exposes each role and adapts synchronization results only at its established application API; the former private backend and broad `SilverBarsRepository` facade are removed. Synchronization returns `SilverBarSyncResult`, preserving success/failure information.
+Storage reports failure in one way (`persistence/errors.py`). A lookup returns
+the record, or `None` only when there is no such record. A write returns its
+useful result, or nothing. Everything else raises `StorageError`, which means
+nothing was changed; its `RefusedError` form means a rule said no, such as
+changing a bar that is in an issued list. Screens catch `StorageError` where
+they can tell the user what did not happen.
 
 Database consumers are typed with `DatabaseManager` itself; the per-consumer
 protocols were removed because each had this one implementation. Repositories
@@ -197,7 +203,7 @@ SSE is primary. A disconnected stream polls current-rates every 10 seconds, sequ
 ## Quality boundaries
 
 - Ruff enables Bugbear, Simplify, Performance and the Bandit security rules. The complexity rules are off: every large function was exempted, so they checked nothing.
-- Mypy fully checks all modules and applies strict-definition/generic/call rules to domain pagination, async runners, encryption, DDA transports, new repository roles, facades, settings pages, and print specifications.
+- Mypy fully checks all modules and applies strict-definition/generic/call rules to async runners, encryption, DDA transports, new repository roles, facades, settings pages, and print reports.
 - Windows CI runs Ruff, mypy, the test suite and the full-startup smoke tests on
   every push and pull request.
 - `UnhandledErrorReporter` is installed while the application runs. Qt hands an
@@ -208,8 +214,8 @@ SSE is primary. A disconnected stream polls current-rates every 10 seconds, sequ
 
 - Add a typed domain type before adding another dictionary-shaped cross-layer contract.
 - Add repository reads, writes, and reconciliation to the corresponding role rather than the public facade.
-- Use keyset cursors for user-visible collections.
-- Use `PagedLoadState` for UI page accumulation and `LatestRequestRunner` for replaceable UI work. Every runner must have one owner that calls cooperative `shutdown()`; never submit new work after shutdown.
-- Keep every report preview, PDF export, and physical print path on typed documents and direct painters. Add estimate changes to Modern's semantic column/section model, and reuse the neutral Modern primitives for the Modern-only silver-bar reports.
-- Keep preview chrome in the application-owned `PrintPreviewDialog`; do not depend on the stock dialog's internal widget hierarchy or action set.
+- Load whole lists in the background, and measure before adding a limit.
+- Use `LatestRequestRunner` for replaceable UI work. Every runner must have one owner that calls cooperative `shutdown()`; never submit new work after shutdown.
+- Keep preview, PDF export and paper on the one painter in `print_painter.py`. A new figure or column belongs in `print_report.py`; how it looks belongs in the painter.
+- Keep the preview toolbar in the application's own `PrintPreviewDialog`; do not depend on the widgets inside Qt's stock preview dialog.
 - Keep DDA selection pinned to the stable item ID and `finalRate`.

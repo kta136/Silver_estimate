@@ -329,7 +329,6 @@ def test_perform_data_wipe_removes_files(tmp_path, monkeypatch, settings_stub):
     unfinished.mkdir()
     (unfinished / "replaced.sqlcipher").write_text("encrypted")
 
-    settings_stub()
     credential_store.set_password_hash("main", "hash")
     credential_store.set_password_hash("backup", "backup")
     device_secret = credential_store.create_device_binding_secret()
@@ -355,11 +354,10 @@ def test_perform_data_wipe_silent_removes_logs(tmp_path, monkeypatch, settings_s
     db_file.write_text("encrypted")
 
     log_root = tmp_path / "logs"
-    (log_root / "archived").mkdir(parents=True)
+    (log_root / "older").mkdir(parents=True)
     (log_root / "silver_app.log").write_text("log")
-    (log_root / "archived" / "old.log").write_text("old log")
+    (log_root / "older" / "old.log").write_text("old log")
 
-    settings_stub()
     credential_store.set_password_hash("main", "hash")
 
     def _get_log_config():

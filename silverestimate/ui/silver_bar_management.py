@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 import logging
-from typing import Any
+from typing import Any, Callable
 
 from PySide6.QtCore import QEvent, QObject, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QKeyEvent
@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 
 from silverestimate.domain.numeric_policy import fixed_decimal
 from silverestimate.domain.silver_bar_workspace import BarListSnapshot
-from silverestimate.persistence.repository_results import RepositoryResult
+from silverestimate.persistence.errors import StorageError
 
 from .display_formatting import count_label, format_display_date
 from .message_dialogs import ask, ask_text, confirm_destructive
@@ -58,7 +58,6 @@ class SilverBarWidget(QWidget):
     suggestions_table: QTableView
     suggestions_model: SilverBarEntryModel
     suggestions_panel: QFrame
-    suggestions_hint: QLabel
     list_bars_table: QTableView
     list_bars_model: SilverBarEntryModel
     list_info_label: QLabel
@@ -91,7 +90,6 @@ class SilverBarWidget(QWidget):
     print_list_button: QPushButton
     generate_optimal_button: QPushButton
     retry_issue_button: QPushButton
-    load_more_button: QPushButton
     more_button: QToolButton
     export_action: QAction
     clear_action: QAction
@@ -196,9 +194,6 @@ class SilverBarWidget(QWidget):
         if QApplication.activeModalWidget() is None:
             callback()
 
-    def position_suggestions(self) -> None:
-        """Available bars live in their own pane, so there is nothing to place."""
-
     def set_available_message(
         self, title: str, body: str = "", *, actions: bool = False
     ) -> None:
@@ -288,7 +283,6 @@ class SilverBarWidget(QWidget):
         self.list_count_label.setText("0 bars")
         self.update_note_hint("")
         self._set_totals(0, 0, 0)
-        self.load_more_button.hide()
         self.set_status("")
         self._update_actions()
         self.focus_weight()
@@ -334,39 +328,26 @@ class SilverBarWidget(QWidget):
             ),
             0,
         )
-        shown = min(len(snapshot.bars), max(1500, selected_row + 1))
-        self.list_bars_model.set_rows(
-            list(snapshot.bars[:shown]), total_count=len(snapshot.bars)
-        )
-        if shown:
+        self.list_bars_model.set_rows(list(snapshot.bars))
+        if snapshot.bars:
             self.list_bars_table.selectRow(selected_row)
             self.list_bars_table.scrollTo(self.list_bars_model.index(selected_row, 0))
-        self.load_more_button.setVisible(shown < len(snapshot.bars))
         self._set_totals(len(snapshot.bars), snapshot.weight, snapshot.fine_weight)
         self._update_actions()
 
-    def load_more_list_rows(self) -> None:
-        if self.snapshot is None:
-            return
-        shown = self.list_bars_model.rowCount()
-        self.list_bars_model.append_rows(
-            list(self.snapshot.bars[shown : shown + 1500]),
-            total_count=len(self.snapshot.bars),
-        )
-        self.load_more_button.setVisible(
-            self.list_bars_model.rowCount() < len(self.snapshot.bars)
-        )
-
     def accept_change(
         self,
-        result: RepositoryResult[BarListSnapshot],
+        change: Callable[[], BarListSnapshot],
         *,
         select_bar_id: int | None = None,
     ) -> bool:
-        if result.failure:
-            self.set_status(result.failure.message, error=True)
+        """Make the change and show the list it leaves, or say why it was not made."""
+        try:
+            snapshot = change()
+        except StorageError as exc:
+            self.set_status(str(exc), error=True)
             return False
-        self.apply_snapshot(result.unwrap(), select_bar_id=select_bar_id)
+        self.apply_snapshot(snapshot, select_bar_id=select_bar_id)
         return True
 
     def add_current_match(self, *args: Any) -> None:
@@ -383,13 +364,13 @@ class SilverBarWidget(QWidget):
         if bar_id is None:
             return
         bar = self.suggestions_model.row_payload(row)
-        self._busy = True
         try:
-            result = self.db_manager.add_bars_to_list(
-                [bar_id], self.current_list_id, self.draft_note
-            )
-            self._busy = False
-            if self.accept_change(result, select_bar_id=bar_id):
+            if self.accept_change(
+                lambda: self.db_manager.add_bars_to_list(
+                    [bar_id], self.current_list_id, self.draft_note
+                ),
+                select_bar_id=bar_id,
+            ):
                 self.weight_search_edit.clear()
                 self._load_controller.schedule_search("", announce=False)
                 weight = fixed_decimal(bar["weight"], 2) if bar else ""
@@ -399,7 +380,6 @@ class SilverBarWidget(QWidget):
             else:
                 self._load_controller.cancel_search(dismiss=False)
         finally:
-            self._busy = False
             self._update_actions()
             self.weight_search_edit.setFocus()
 
@@ -412,7 +392,7 @@ class SilverBarWidget(QWidget):
             return
         row = min(index.row() for index in indexes)
         if self.accept_change(
-            self.db_manager.remove_list_bars(self.current_list_id, ids)
+            lambda: self.db_manager.remove_list_bars(self.current_list_id, ids)
         ):
             if self.list_bars_model.rowCount():
                 self.list_bars_table.selectRow(
@@ -441,7 +421,6 @@ class SilverBarWidget(QWidget):
         self.list_totals_label.set_values(
             ("…", "…", "…"), empty=True, summary="Loading totals…"
         )
-        self.load_more_button.hide()
         self._load_controller.load_list(list_id)
 
     def open_saved_list(self) -> None:
@@ -467,11 +446,10 @@ class SilverBarWidget(QWidget):
             default_to_cancel=True,
         ):
             return
-        result = self.db_manager.reactivate_silver_bar_list(snapshot.list_id)
-        if result.failure:
-            self.set_status(
-                f"Could not reopen this list. {result.failure.message}", error=True
-            )
+        try:
+            self.db_manager.reactivate_silver_bar_list(snapshot.list_id)
+        except StorageError as exc:
+            self.set_status(f"Could not reopen this list. {exc}", error=True)
             return
         self.open_list(snapshot.list_id)
 
@@ -496,7 +474,7 @@ class SilverBarWidget(QWidget):
                 self.update_note_hint(self.draft_note)
             else:
                 self.accept_change(
-                    self.db_manager.save_active_list_note(
+                    lambda: self.db_manager.save_active_list_note(
                         self.current_list_id, note.strip()
                     )
                 )
@@ -513,7 +491,9 @@ class SilverBarWidget(QWidget):
             action_label="Clear List",
         ):
             return
-        if self.accept_change(self.db_manager.remove_list_bars(self.current_list_id)):
+        if self.accept_change(
+            lambda: self.db_manager.remove_list_bars(self.current_list_id)
+        ):
             self.set_status("List cleared · Saved.")
         self.focus_weight()
 
@@ -528,12 +508,13 @@ class SilverBarWidget(QWidget):
             action_label="Delete List",
         ):
             return
-        result = self.db_manager.delete_active_list(self.current_list_id)
-        if result.failure:
-            self.set_status(result.failure.message, error=True)
-        else:
-            self.create_new_list()
-            self.set_status("List deleted. Its bars are available again.")
+        try:
+            self.db_manager.delete_active_list(self.current_list_id)
+        except StorageError as exc:
+            self.set_status(str(exc), error=True)
+            return
+        self.create_new_list()
+        self.set_status("List deleted. Its bars are available again.")
 
     def export_current_list_to_csv(self) -> None:
         if self.snapshot is None or self._busy:
@@ -665,12 +646,6 @@ class SilverBarWidget(QWidget):
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Backtab):
             self.focus_weight()
             return True
-        if (
-            key == Qt.Key.Key_Down
-            and self.list_bars_table.currentIndex().row()
-            == self.list_bars_model.rowCount() - 1
-        ):
-            self.load_more_list_rows()
         return False
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
@@ -717,11 +692,10 @@ class SilverBarWidget(QWidget):
         super().keyPressEvent(event)
 
     def shutdown(self) -> None:
-        """Stop every search and print job; safe to call more than once."""
+        """Stop every search; safe to call more than once."""
         if not self._closed:
             self._closed = True
             self._load_controller.shutdown()
-            self._list_print_controller.shutdown()
 
     def closeEvent(self, event) -> None:
         self.shutdown()

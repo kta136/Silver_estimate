@@ -19,14 +19,14 @@ from typing import (
 )
 
 from silverestimate.domain.numeric_policy import fixed_decimal
-from silverestimate.domain.pagination import (
-    Page,
-    SilverBarHistoryCursor,
-)
 from silverestimate.domain.silver_bar_workspace import (
     BarListSnapshot,
-    BarWeightCursor,
     normalize_weight_prefix,
+)
+from silverestimate.persistence.errors import (
+    open_connection,
+    read_transaction,
+    storage_errors,
 )
 
 if TYPE_CHECKING:
@@ -39,14 +39,6 @@ class SilverBarRepositoryBase:
     def __init__(self, db_manager: DatabaseManager) -> None:
         self._db = db_manager
         self._logger = getattr(db_manager, "logger", logging.getLogger(__name__))
-
-    @property
-    def _conn(self) -> Any:
-        return getattr(self._db, "conn", None)
-
-    @property
-    def _cursor(self) -> Any:
-        return getattr(self._db, "cursor", None)
 
     @staticmethod
     def _normalize_bar_ids(bar_ids: Iterable[int]) -> List[int]:
@@ -70,15 +62,6 @@ class SqlStatement:
 
     query: str
     params: Sequence[Any]
-
-
-def normalize_row_limit(limit: Any, *, default: int, minimum: int = 100) -> int:
-    """Normalize table row limits used across silver-bar views."""
-
-    try:
-        return max(int(minimum), int(limit))
-    except TypeError, ValueError:
-        return max(int(minimum), int(default))
 
 
 def _register_weight_text(conn: Any) -> None:
@@ -116,24 +99,11 @@ def _history_filters(
     return conditions, params
 
 
-def build_history_bars_count_query(
-    *, voucher_term: str = "", weight_text: str = "", status_text: str = "All Statuses"
-) -> SqlStatement:
-    conditions, params = _history_filters(voucher_term, weight_text, status_text)
-    query = "SELECT COUNT(*) FROM silver_bars sb"
-    if conditions:
-        query += " WHERE " + " AND ".join(conditions)
-    return SqlStatement(query, tuple(params))
-
-
 def build_history_bars_query(
     *,
     voucher_term: str = "",
     weight_text: str = "",
     status_text: str = "All Statuses",
-    limit: int = 2000,
-    after_date_added: str | None = None,
-    after_bar_id: int | None = None,
 ) -> SqlStatement:
     """Build the history search query used by the history dialog worker.
 
@@ -141,15 +111,6 @@ def build_history_bars_query(
     """
 
     conditions, params = _history_filters(voucher_term, weight_text, status_text)
-
-    if after_date_added is not None and after_bar_id is not None:
-        conditions.append(
-            "COALESCE(sb.date_added, '') <= ? AND (COALESCE(sb.date_added, '') < ? OR "
-            "(COALESCE(sb.date_added, '') = ? AND sb.bar_id < ?))"
-        )
-        params.extend(
-            (after_date_added, after_date_added, after_date_added, int(after_bar_id))
-        )
 
     query = (
         "SELECT "
@@ -169,42 +130,23 @@ def build_history_bars_query(
         )
     if conditions:
         query += " WHERE " + " AND ".join(conditions)
-    query += " ORDER BY COALESCE(sb.date_added, '') DESC, sb.bar_id DESC LIMIT ?"
-    params.append(normalize_row_limit(limit, default=2000))
+    query += " ORDER BY COALESCE(sb.date_added, '') DESC, sb.bar_id DESC"
     return SqlStatement(query, tuple(params))
 
 
-def search_weight_prefix(
-    conn: Any,
-    prefix: str,
-    *,
-    cursor: BarWeightCursor | None = None,
-    limit: int = 50,
-) -> Page[dict[str, Any], BarWeightCursor]:
-    prefix = normalize_weight_prefix(prefix) if prefix.strip() else ""
-    page_size = max(1, min(int(limit), 500))
+def search_weight_prefix(conn: Any, prefix: str) -> list[dict[str, Any]]:
+    """Return every available bar whose weight starts with ``prefix``, or all of them."""
     query = """SELECT sb.*, e.note AS estimate_note
                FROM silver_bars sb LEFT JOIN estimates e
                ON e.voucher_no = sb.estimate_voucher_no
                WHERE sb.status = 'In Stock' AND sb.list_id IS NULL"""
     params: list[Any] = []
-    if prefix:
+    if prefix.strip():
         _register_weight_text(conn)
         query += " AND bar_weight_text(sb.weight) LIKE ?"
-        params.append(prefix + "%")
-    if cursor is not None:
-        query += " AND (sb.weight > ? OR (sb.weight = ? AND sb.bar_id > ?))"
-        params.extend([cursor.weight, cursor.weight, cursor.bar_id])
-    query += " ORDER BY sb.weight, sb.bar_id LIMIT ?"
-    params.append(page_size + 1)
-    fetched = [dict(row) for row in conn.execute(query, params).fetchall()]
-    rows = fetched[:page_size]
-    next_cursor = (
-        BarWeightCursor(float(rows[-1]["weight"]), int(rows[-1]["bar_id"]))
-        if len(fetched) > page_size
-        else None
-    )
-    return Page(tuple(rows), None, next_cursor)
+        params.append(normalize_weight_prefix(prefix) + "%")
+    query += " ORDER BY sb.weight, sb.bar_id"
+    return [dict(row) for row in conn.execute(query, params).fetchall()]
 
 
 def read_list_snapshot(conn: Any, list_id: int) -> BarListSnapshot:
@@ -230,15 +172,8 @@ class SilverBarQueryRepository(SilverBarRepositoryBase):
     """Own every silver-bar and list read."""
 
     def get_list_snapshot(self, list_id: int) -> BarListSnapshot:
-        conn = self._conn
-        own_transaction = not conn.in_transaction
-        if own_transaction:
-            conn.execute("BEGIN")
-        try:
-            return read_list_snapshot(conn, list_id)
-        finally:
-            if own_transaction:
-                conn.rollback()
+        with storage_errors(self._logger), read_transaction(self._db):
+            return read_list_snapshot(self._db.conn, list_id)
 
     def get_silver_bars(
         self,
@@ -251,9 +186,6 @@ class SilverBarQueryRepository(SilverBarRepositoryBase):
 
         A failed read raises: an empty result always means that no bar matches.
         """
-        cursor = self._cursor
-        if not cursor:
-            raise RuntimeError("No database connection.")
         query = (
             "SELECT sb.*, e.note AS estimate_note "
             "FROM silver_bars sb "
@@ -270,8 +202,10 @@ class SilverBarQueryRepository(SilverBarRepositoryBase):
         if unassigned_only:
             query += " AND sb.list_id IS NULL"
         query += " ORDER BY sb.date_added DESC, sb.bar_id DESC"
-        cursor.execute(query, params)
-        return cast(list[SilverBarRow], cursor.fetchall())
+        with storage_errors(self._logger, "Could not read the silver bars"):
+            _, cursor = open_connection(self._db)
+            cursor.execute(query, params)
+            return cast(list[SilverBarRow], cursor.fetchall())
 
 
 class SilverBarsSnapshotRepository:
@@ -289,27 +223,19 @@ class SilverBarsSnapshotRepository:
     def _connect(self) -> Any:
         return self._connection_factory(self._cancel_event)
 
-    def search_weight_prefix(
-        self, prefix: str, *, cursor: BarWeightCursor | None = None, limit: int = 50
-    ) -> Page[dict[str, Any], BarWeightCursor]:
+    def search_weight_prefix(self, prefix: str) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
-            return search_weight_prefix(conn, prefix, cursor=cursor, limit=limit)
+            return search_weight_prefix(conn, prefix)
 
     def get_list_snapshot(self, list_id: int) -> BarListSnapshot:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN")
             return read_list_snapshot(conn, list_id)
 
-    def get_list_history_page(
-        self,
-        *,
-        search_term: str = "",
-        state: str = "All",
-        cursor: int | None = None,
-        include_total: bool = True,
-        limit: int = 500,
-    ) -> Page[dict[str, Any], int]:
-        """Search saved lists with complete inventory totals in one read snapshot."""
+    def get_list_history(
+        self, *, search_term: str = "", state: str = "All"
+    ) -> list[dict[str, Any]]:
+        """Return every saved list that matches, with its totals, newest first."""
         conditions = ["1 = 1"]
         params: list[Any] = []
         if search_term.strip():
@@ -321,85 +247,36 @@ class SilverBarsSnapshotRepository:
                 if state == "Active"
                 else "l.issued_date IS NOT NULL"
             )
-        where = " AND ".join(conditions)
-        size = max(1, min(int(limit), 1000))
         with closing(self._connect()) as conn:
-            conn.execute("BEGIN")
-            total = None
-            if include_total:
-                total = int(
-                    conn.execute(
-                        f"SELECT COUNT(*) FROM silver_bar_lists l WHERE {where}",  # noqa: S608
-                        params,
-                    ).fetchone()[0]
-                )
-            if cursor is not None:
-                where += " AND l.list_id < ?"
-                params.append(cursor)
-            rows = [
-                dict(row)
-                for row in conn.execute(
-                    f"""SELECT l.*, COUNT(sb.bar_id) AS bar_count,
-                           COALESCE(SUM(sb.weight), 0) AS weight,
-                           COALESCE(SUM(sb.fine_weight), 0) AS fine_weight
-                    FROM silver_bar_lists l
-                    LEFT JOIN silver_bars sb ON sb.list_id = l.list_id
-                    WHERE {where} GROUP BY l.list_id ORDER BY l.list_id DESC LIMIT ?""",  # noqa: S608
-                    [*params, size + 1],
-                ).fetchall()
-            ]
-        has_more = len(rows) > size
-        rows = rows[:size]
-        return Page(tuple(rows), total, int(rows[-1]["list_id"]) if has_more else None)
+            rows = conn.execute(
+                f"""SELECT l.*, COUNT(sb.bar_id) AS bar_count,
+                       COALESCE(SUM(sb.weight), 0) AS weight,
+                       COALESCE(SUM(sb.fine_weight), 0) AS fine_weight
+                FROM silver_bar_lists l
+                LEFT JOIN silver_bars sb ON sb.list_id = l.list_id
+                WHERE {" AND ".join(conditions)}
+                GROUP BY l.list_id ORDER BY l.list_id DESC""",  # noqa: S608
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
 
-    def search_history_bars_page(
+    def search_history_bars(
         self,
         *,
         voucher_term: str = "",
         weight_text: str = "",
         status_text: str = "All Statuses",
-        cursor: SilverBarHistoryCursor | None = None,
-        include_total: bool = True,
-        limit: int = 1000,
-    ) -> Page[dict[str, Any], SilverBarHistoryCursor]:
-        page_size = max(1, min(int(limit), 5000))
-        count_statement = build_history_bars_count_query(
-            voucher_term=voucher_term,
-            weight_text=weight_text,
-            status_text=status_text,
-        )
+    ) -> list[dict[str, Any]]:
+        """Return every bar that matches, latest added first."""
         statement = build_history_bars_query(
             voucher_term=voucher_term,
             weight_text=weight_text,
             status_text=status_text,
-            limit=page_size + 1,
-            after_date_added=cursor.date_added if cursor else None,
-            after_bar_id=cursor.bar_id if cursor else None,
         )
         with closing(self._connect()) as conn:
-            conn.execute("BEGIN")
             _register_weight_text(conn)
-            db_cursor = conn.cursor()
-            total = None
-            if include_total:
-                db_cursor.execute(
-                    count_statement.query,
-                    tuple(count_statement.params),
-                )
-                count_row = db_cursor.fetchone()
-                total = int(count_row[0]) if count_row else 0
-            db_cursor.execute(statement.query, tuple(statement.params))
-            fetched = [dict(row) for row in db_cursor.fetchall()]
-        has_more = len(fetched) > page_size
-        rows = fetched[:page_size]
-        next_cursor = None
-        if has_more and rows:
-            last = rows[-1]
-            next_cursor = SilverBarHistoryCursor(
-                str(last.get("date_added", "") or ""),
-                int(last["bar_id"]),
-            )
-        return Page(tuple(rows), total, next_cursor)
+            rows = conn.execute(statement.query, statement.params).fetchall()
+        return [dict(row) for row in rows]
 
 
 __all__ = [
@@ -407,9 +284,7 @@ __all__ = [
     "SilverBarRepositoryBase",
     "SilverBarsSnapshotRepository",
     "SqlStatement",
-    "build_history_bars_count_query",
     "build_history_bars_query",
-    "normalize_row_limit",
     "read_list_snapshot",
     "search_weight_prefix",
 ]

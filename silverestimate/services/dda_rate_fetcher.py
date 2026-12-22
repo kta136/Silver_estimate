@@ -20,9 +20,8 @@ from PySide6.QtNetwork import (
 )
 
 from silverestimate.infrastructure.settings import (
+    ApplicationSettings,
     SettingsKey,
-    SettingsStore,
-    as_settings_store,
     get_app_settings,
 )
 
@@ -286,7 +285,7 @@ class DdaSnapshotStore:
     def __init__(
         self,
         *,
-        settings_provider: Callable[[], SettingsStore] = get_app_settings,
+        settings_provider: Callable[[], ApplicationSettings] = get_app_settings,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings_provider = settings_provider
@@ -300,7 +299,7 @@ class DdaSnapshotStore:
             dict(snapshot.market_state) if snapshot.market_state is not None else None
         )
         try:
-            settings = as_settings_store(self._settings_provider())
+            settings = self._settings_provider()
             settings.set(
                 SettingsKey.RATES_VERIFIED_SNAPSHOT,
                 json.dumps(payload, sort_keys=True, separators=(",", ":")),
@@ -311,7 +310,7 @@ class DdaSnapshotStore:
 
     def load(self) -> DdaRateSnapshot | None:
         try:
-            raw = as_settings_store(self._settings_provider()).get_text(
+            raw = self._settings_provider().get_text(
                 SettingsKey.RATES_VERIFIED_SNAPSHOT,
             )
             decoded = json.loads(str(raw)) if raw else None

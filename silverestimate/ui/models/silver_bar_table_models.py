@@ -14,7 +14,7 @@ from PySide6.QtGui import QBrush, QColor
 
 from silverestimate.domain.numeric_policy import WEIGHT_PLACES, fixed_decimal
 from silverestimate.ui.display_formatting import format_display_date
-from silverestimate.ui.models.table_sorting import insert_model_rows, sort_model_rows
+from silverestimate.ui.models.table_sorting import sort_model_rows
 
 
 class _BaseSilverBarTableModel(QAbstractTableModel):
@@ -23,7 +23,6 @@ class _BaseSilverBarTableModel(QAbstractTableModel):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._rows: list[dict[str, Any]] = []
-        self._total_count = 0
         self._sort_column: Optional[int] = None
         self._sort_order = Qt.SortOrder.AscendingOrder
 
@@ -100,16 +99,9 @@ class _BaseSilverBarTableModel(QAbstractTableModel):
             reverse=reverse,
         )
 
-    def set_rows(
-        self, rows: list[dict[str, Any]], total_count: int | None = None
-    ) -> None:
+    def set_rows(self, rows: list[dict[str, Any]]) -> None:
         self.beginResetModel()
         self._rows = [dict(row) for row in list(rows or [])]
-        self._total_count = (
-            int(total_count)
-            if isinstance(total_count, int) and total_count >= 0
-            else len(self._rows)
-        )
         if self._sort_column is not None and self._rows:
             reverse = self._sort_order == Qt.SortOrder.DescendingOrder
             self._rows.sort(
@@ -118,26 +110,8 @@ class _BaseSilverBarTableModel(QAbstractTableModel):
             )
         self.endResetModel()
 
-    def total_count(self) -> int:
-        return self._total_count
-
     def clear_rows(self) -> None:
-        self.set_rows([], total_count=0)
-
-    def append_rows(
-        self, rows: list[dict[str, Any]], total_count: int | None = None
-    ) -> None:
-        column = self._sort_column
-        insert_model_rows(
-            self,
-            self._rows,
-            [dict(row) for row in rows],
-            key=(lambda row: self.sort_key_for_row(row, column))
-            if column is not None
-            else None,
-            reverse=self._sort_order == Qt.SortOrder.DescendingOrder,
-        )
-        self._total_count = total_count if total_count is not None else len(self._rows)
+        self.set_rows([])
 
     def row_payload(self, row: int) -> Optional[dict[str, Any]]:
         if 0 <= row < len(self._rows):

@@ -3,6 +3,7 @@ from PySide6.QtCore import QItemSelectionModel, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QLabel, QPushButton
 
+from silverestimate.persistence.errors import StorageError
 from silverestimate.ui.item_selection_dialog import ItemSelectionDialog
 
 
@@ -251,9 +252,25 @@ def test_fast_search_provider_limits_visible_rows(qtbot):
     assert db.calls
 
 
-def test_requires_selection_search_provider():
-    class _MissingSearchDb:
-        pass
+def test_a_failed_search_is_not_reported_as_no_matches(
+    qtbot, sample_items, monkeypatch
+):
+    dialog = _make_dialog(qtbot, sample_items, term="AD")
 
-    with pytest.raises(AttributeError):
-        ItemSelectionDialog(_MissingSearchDb(), "")
+    def fail(*_args, **_kwargs):
+        raise StorageError("disk stopped answering")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(dialog.db_manager, "search_items_for_selection", fail)
+        dialog.search_edit.setText("ZZ")
+        QTest.keyClick(dialog.search_edit, Qt.Key.Key_Return)
+
+    # Enter must not choose one of the items found by the search before.
+    assert dialog.isVisible()
+    assert dialog.items_model.rowCount() == 0
+    assert dialog.empty_label.text() == "disk stopped answering"
+    assert not dialog.select_button.isEnabled()
+
+    dialog.search_edit.setText("NOTHING")
+    dialog._apply_filter_now()
+    assert dialog.empty_label.text().startswith("No matches found")

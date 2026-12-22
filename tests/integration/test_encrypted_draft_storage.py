@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 
 from silverestimate.persistence.database_manager import DatabaseManager
+from silverestimate.persistence.draft_repository import DraftRepository
+from silverestimate.persistence.errors import StorageError
 from tests.factories import estimate_totals, regular_item
 
 
@@ -16,7 +18,7 @@ def db(tmp_path):
     manager = DatabaseManager(
         str(tmp_path / "live.db"), "password", device_secret=b"D" * 32
     )
-    assert manager.add_item("REG001", "Regular", 90, "WT", 1)
+    manager.add_item("REG001", "Regular", 90, "WT", 1)
     yield manager
     manager.close()
 
@@ -93,7 +95,7 @@ def _save(db, voucher="1", *, draft_token=None):
         [],
         estimate_totals(),
         draft_token=draft_token,
-    ).success
+    )
 
 
 def test_estimate_save_clears_its_own_draft_atomically(db):
@@ -101,10 +103,11 @@ def test_estimate_save_clears_its_own_draft_atomically(db):
     db.conn.execute(
         "CREATE TRIGGER fail_save BEFORE INSERT ON estimates BEGIN SELECT RAISE(ABORT, 'Injected'); END"
     )
-    assert not _save(db, draft_token="token")
+    with pytest.raises(StorageError, match="Injected"):
+        _save(db, draft_token="token")
     assert db.draft_repository.load().payload == "draft"
     db.conn.execute("DROP TRIGGER fail_save")
-    assert _save(db, draft_token="token")
+    _save(db, draft_token="token")
     assert db.draft_repository.load() is None
 
 
@@ -112,8 +115,22 @@ def test_estimate_save_clears_its_own_draft_atomically(db):
 def test_saving_another_entry_keeps_the_recovery_copy(db, voucher):
     """A shared voucher number is not ownership; only the token is."""
     assert db.draft_repository.write("token", voucher, "draft", expected_token=None)
-    assert _save(db)
+    _save(db)
     assert db.draft_repository.load().payload == "draft"
+
+
+@pytest.mark.parametrize("closed", [True, False], ids=["closed", "maintenance"])
+def test_an_unavailable_database_is_not_a_missing_estimate(db, monkeypatch, closed):
+    """Restoring a copy would otherwise open it as a new estimate."""
+    _save(db)
+    assert db.draft_repository.saved_mark("1")
+    assert db.draft_repository.saved_mark("2") is None
+
+    unavailable = DraftRepository(
+        lambda: None if closed else db.conn, lambda: not closed
+    )
+    with pytest.raises(StorageError, match="unavailable"):
+        unavailable.saved_mark("1")
 
 
 def test_a_copy_kept_for_later_frees_the_slot_and_can_be_taken_back(db):
@@ -167,7 +184,7 @@ def test_backup_rekey_and_restore_preserve_recovery(db, tmp_path):
 @pytest.mark.parametrize("operation", ["delete_all_estimates", "drop_tables"])
 def test_deliberate_purge_removes_recovery(db, operation):
     assert db.draft_repository.write("token", "1", "draft", expected_token=None)
-    assert getattr(db, operation)()
+    getattr(db, operation)()
     if operation == "drop_tables":
         db.setup_database()
     assert db.draft_repository.load() is None

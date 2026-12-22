@@ -3,6 +3,7 @@ from typing import Dict, Iterable, List, Optional
 import pytest
 
 from silverestimate.domain.estimate_save import EstimateSaveResult
+from silverestimate.persistence.errors import StorageError
 from silverestimate.presenter import (
     EstimateEntryPresenter,
     LoadedEstimate,
@@ -16,22 +17,25 @@ class FakeRepository:
         self.generated_voucher = "V001"
         self.load_estimate_response: Optional[Dict] = None
         self.save_calls: List[Dict] = []
-        self.save_result = EstimateSaveResult(True)
+        self.save_result = EstimateSaveResult()
+        self.fail_with: Optional[Exception] = None
         self.fetch_item_map: Dict[str, Dict] = {}
         self.fetch_items_calls: List[List[str]] = []
         self.deleted_vouchers: List[str] = []
-        self.last_error = None
 
     def generate_voucher_no(self) -> str:
+        self._fail_when_asked()
         return self.generated_voucher
 
     def get_estimate_by_voucher(self, voucher_no: str) -> Optional[Dict]:
         return self.load_estimate_response
 
     def get_item_by_code(self, code: str) -> Optional[Dict]:
+        self._fail_when_asked()
         return self.fetch_item_map.get(code)
 
     def get_items_by_codes(self, codes: Iterable[str]) -> Dict[str, Dict]:
+        self._fail_when_asked()
         requested = [str(code) for code in codes]
         self.fetch_items_calls.append(requested)
         return {
@@ -64,11 +68,16 @@ class FakeRepository:
                 "draft": draft_token,
             }
         )
+        self._fail_when_asked()
         return self.save_result
 
-    def delete_single_estimate(self, voucher_no: str) -> bool:
+    def _fail_when_asked(self) -> None:
+        if self.fail_with is not None:
+            raise self.fail_with
+
+    def delete_single_estimate(self, voucher_no: str) -> None:
+        self._fail_when_asked()
         self.deleted_vouchers.append(voucher_no)
-        return True
 
 
 class FakeView:
@@ -270,7 +279,7 @@ def test_save_estimate_passes_bar_identity_in_the_single_atomic_save(
 ):
     presenter, view, repo = presenter_fixtures
     payload = _Make_sample_payload()
-    repo.save_result = EstimateSaveResult(True, bars_added=1)
+    repo.save_result = EstimateSaveResult(bars_added=1)
 
     outcome = presenter.save_estimate(payload)
 
@@ -285,7 +294,7 @@ def test_save_estimate_passes_bar_identity_in_the_single_atomic_save(
 def test_save_estimate_failure_returns_error(presenter_fixtures):
     presenter, view, repo = presenter_fixtures
     payload = _Make_sample_payload()
-    repo.save_result = EstimateSaveResult(False, error_detail="database failure")
+    repo.fail_with = StorageError("database failure")
 
     outcome = presenter.save_estimate(payload)
 
@@ -297,8 +306,35 @@ def test_save_estimate_failure_returns_error(presenter_fixtures):
 def test_delete_estimate_asks_the_database(presenter_fixtures):
     presenter, view, repo = presenter_fixtures
 
-    assert presenter.delete_estimate("V500")
+    presenter.delete_estimate("V500")
     assert repo.deleted_vouchers == ["V500"]
+
+    repo.fail_with = StorageError("database failure")
+    with pytest.raises(StorageError, match="database failure"):
+        presenter.delete_estimate("V501")
+
+
+def test_a_failed_number_leaves_the_box_empty_and_says_so(presenter_fixtures):
+    presenter, view, repo = presenter_fixtures
+    view.set_voucher_number("7")
+    repo.fail_with = StorageError("database failure")
+
+    assert presenter.generate_voucher() == ""
+
+    assert view.voucher_number == ""
+    assert view.status_messages == ["database failure"]
+
+
+def test_a_failed_item_lookup_is_not_an_unknown_code(presenter_fixtures):
+    presenter, view, repo = presenter_fixtures
+    view.prompt_return = {"code": "OTHER"}
+    repo.fail_with = StorageError("database failure")
+
+    with pytest.raises(StorageError, match="database failure"):
+        presenter.handle_item_code(1, "REG")
+
+    # Choosing another item would answer a question nobody asked.
+    assert view.populate_row_calls == []
 
 
 def test_load_estimate_transforms_database_response(presenter_fixtures):

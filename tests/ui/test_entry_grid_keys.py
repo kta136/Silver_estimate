@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QAbstractItemView, QLineEdit, QMessageBox
 
 from silverestimate.domain.estimate_entry import EstimateEntryRowState
 from silverestimate.domain.estimate_models import EstimateLineCategory
+from silverestimate.persistence.errors import StorageError
 from silverestimate.services.estimate_calculator import with_calculated_amounts
 from silverestimate.ui.estimate_entry_logic.constants import (
     COL_CODE,
@@ -82,7 +83,7 @@ class Grid:
 
 @pytest.fixture
 def grid(history_db, make_estimate_widget, qtbot, monkeypatch):
-    assert history_db.add_item("PCS", "Per piece", 80, "PC", 5)
+    history_db.add_item("PCS", "Per piece", 80, "PC", 5)
     widget = make_estimate_widget(history_db)
     del widget.presenter.handle_item_code
     monkeypatch.setattr(
@@ -130,6 +131,64 @@ def test_pieces_are_a_stop_only_for_per_piece_items(grid):
     assert grid.at == (1, COL_CODE)
     assert grid.rows[0].pieces == 1000
     assert grid.rows[0].wage_amount == 5000
+
+
+@pytest.mark.parametrize("before", [_row("RET"), None], ids=["another", "new-line"])
+def test_a_code_that_cannot_be_looked_up_leaves_the_line_as_it_was(
+    grid, history_db, monkeypatch, before
+):
+    def fail(_code):
+        raise StorageError("Could not look up the item")
+
+    toasts = []
+    grid.widget.main_window.show_toast = lambda text, **_: toasts.append(text)
+    grid.fill([before] if before else [])
+    grid.click(0, COL_CODE)
+    as_it_was = grid.table.get_all_rows()
+
+    with monkeypatch.context() as broken:
+        broken.setattr(history_db, "get_item_by_code", fail)
+        grid.type("REG")
+        grid.press(Key.Key_Return)
+
+    assert toasts == ["Could not look up the item"]
+    assert grid.table.get_all_rows() == as_it_was
+    assert not grid.widget.has_unsaved_changes()
+    assert grid.at == (0, COL_CODE) and grid.editor is not None
+
+    grid.editor.selectAll()
+    grid.type("REG")
+    grid.press(Key.Key_Return)
+    assert (grid.rows[0].code, grid.rows[0].purity) == ("REG", 90)
+    assert grid.at == (0, COL_GROSS)
+
+
+def test_nothing_is_saved_when_the_last_code_cannot_be_looked_up(
+    grid, history_db, monkeypatch
+):
+    def fail(_code):
+        raise StorageError("Could not look up the item")
+
+    toasts = []
+    grid.widget.main_window.show_toast = lambda text, **_: toasts.append(text)
+    grid.fill([_row("RET")])
+    grid.widget.voucher_edit.setText("5")
+    grid.click(0, COL_CODE)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(history_db, "get_item_by_code", fail)
+        grid.type("REG")
+        grid.widget.save_estimate()
+
+    assert set(toasts) == {"Could not look up the item"}
+    assert not history_db.estimate_exists("5")
+
+    # The next code is an ordinary one again.
+    grid.click(0, COL_CODE)
+    grid.editor.selectAll()
+    grid.type("REG")
+    grid.press(Key.Key_Return)
+    assert (grid.rows[0].code, grid.at) == ("REG", (0, COL_GROSS))
 
 
 @pytest.mark.parametrize("key", [Key.Key_Backspace, Key.Key_Backtab])

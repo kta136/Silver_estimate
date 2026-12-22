@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Callable
+from typing import Callable
 
 from PySide6.QtWidgets import (
     QFileDialog,
@@ -20,13 +20,16 @@ from PySide6.QtWidgets import (
 )
 
 from silverestimate.infrastructure.settings import SettingsKey, get_app_settings
+from silverestimate.persistence.database_manager import (
+    DatabaseManager,
+    MaintenanceOutcome,
+    MaintenanceStatus,
+)
+from silverestimate.services.main_commands import MainCommandOutcome
 from silverestimate.ui.database_maintenance import run_database_maintenance
 from silverestimate.ui.display_formatting import format_local_timestamp
 from silverestimate.ui.maintenance_progress import MaintenanceProgressDialog
 from silverestimate.ui.message_dialogs import ask_text, with_details
-
-if TYPE_CHECKING:
-    from silverestimate.persistence.database_manager import DatabaseManager
 
 LOGGER = logging.getLogger(__name__)
 DATABASE_BACKUP_FILTER = "Silver Estimate Encrypted Backup (*.sedbbackup)"
@@ -42,12 +45,12 @@ def format_backup_time(stamp: str | None) -> str:
 class DataManagementActions:
     """High-level application commands surfaced by the data page."""
 
-    delete_all_estimates: Callable[[], object]
-    delete_all_data: Callable[[], object]
-    restore_item_catalog: Callable[[], object]
-    create_item_catalog_backup: Callable[[], object]
-    delete_vouchers_by_range: Callable[[], object]
-    close_after_restore: Callable[[], object]
+    delete_all_estimates: Callable[[], MainCommandOutcome]
+    delete_all_data: Callable[[], MainCommandOutcome]
+    restore_item_catalog: Callable[[], MainCommandOutcome]
+    create_item_catalog_backup: Callable[[], MainCommandOutcome]
+    delete_vouchers_by_range: Callable[[], MainCommandOutcome]
+    close_after_restore: Callable[[], None]
 
 
 @dataclass(frozen=True)
@@ -152,38 +155,32 @@ class SettingsDataController:
         return path if path.lower().endswith(".sedbbackup") else f"{path}.sedbbackup"
 
     @staticmethod
-    def _maintenance_result(outcome: object, fallback_path: str) -> DataActionResult:
-        message = str(getattr(outcome, "message", "") or "")
-        path = getattr(outcome, "path", None)
-        status = getattr(outcome, "status", None)
-        succeeded = getattr(status, "name", "") == "SUCCESS"
+    def _maintenance_result(
+        outcome: MaintenanceOutcome, fallback_path: str
+    ) -> DataActionResult:
         return DataActionResult(
-            succeeded=succeeded,
-            message=message,
-            path=str(path or fallback_path),
+            succeeded=outcome.status is MaintenanceStatus.SUCCESS,
+            message=outcome.message,
+            path=outcome.path or fallback_path,
         )
 
     @staticmethod
     def _run_command(
-        command: Callable[[], object],
+        command: Callable[[], MainCommandOutcome],
         label: str,
     ) -> DataActionResult:
         try:
-            result = command()
+            outcome = command()
         except Exception as exc:
             LOGGER.error("%s failed: %s", label, exc, exc_info=True)
             return DataActionResult(False, str(exc))
-        message = str(getattr(result, "message", "") or "")
-        if bool(getattr(result, "cancelled", False)):
+        if outcome.succeeded or outcome.cancelled:
             return DataActionResult(
-                succeeded=False,
-                message=message,
-                cancelled=True,
+                succeeded=outcome.succeeded,
+                message=outcome.message,
+                cancelled=outcome.cancelled,
             )
-        succeeded = getattr(result, "succeeded", None)
-        if result is False or succeeded is False:
-            return DataActionResult(False, message or f"{label} failed.")
-        return DataActionResult(True, message=message)
+        return DataActionResult(False, outcome.message or f"{label} failed.")
 
 
 class DataManagementPage(QWidget):
@@ -430,14 +427,13 @@ class DataManagementPage(QWidget):
         if self._maintenance_active:
             return DataActionResult(False, "Database maintenance is already active.")
         self._maintenance_active = True
-        dialog = MaintenanceProgressDialog(operation, title, self)
+        results: list[DataActionResult] = []
+        dialog = MaintenanceProgressDialog(
+            lambda: results.append(operation()), title, self
+        )
         try:
-            result = dialog.run_operation()
-            if not isinstance(result, DataActionResult):
-                return DataActionResult(
-                    False, "Maintenance returned an invalid result."
-                )
-            return result
+            dialog.run_operation()
+            return results[0]
         except Exception as exc:
             LOGGER.exception("Database maintenance failed")
             return DataActionResult(False, str(exc))

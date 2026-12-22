@@ -282,6 +282,12 @@ class EstimateEntryWidget(QWidget):
         self._show_toast(message, timeout, level)
 
     def _show_toast(self, message, timeout, level) -> None:
+        if self.initializing:
+            # The main window clears its toast when it brings this screen up.
+            QTimer.singleShot(
+                0, self, lambda: self._show_toast(message, timeout, level)
+            )
+            return
         show_toast = getattr(self.main_window, "show_toast", None)
         if callable(show_toast):
             show_toast(message, timeout=timeout, level=level)
@@ -382,7 +388,7 @@ class EstimateEntryWidget(QWidget):
 
     def stop_background_work(self) -> None:
         """Stop callbacks before the containing window closes its database."""
-        self.workflow_controller.shutdown_print_previews()
+        self.workflow_controller.preview_timer.stop()
         if self.draft_recovery is not None:
             self.draft_recovery.stop()
 

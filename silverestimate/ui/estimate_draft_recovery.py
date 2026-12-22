@@ -19,6 +19,7 @@ from silverestimate.persistence.draft_repository import (
     DraftRecord,
     DraftRepository,
 )
+from silverestimate.persistence.errors import StorageError
 from silverestimate.ui.display_formatting import format_local_timestamp
 from silverestimate.ui.message_dialogs import (
     ROLE_DANGER_OUTLINE,
@@ -310,6 +311,10 @@ class EstimateDraftRecovery:
             self._captured_editor = editor
             self._set_status(f"Captured {datetime.now():%H:%M:%S}")
             return True
+        except StorageError:
+            # Maintenance holds the database; the next tick tries again.
+            self._set_status("Waiting")
+            return False
         except Exception:
             self.host.logger.exception("Could not update encrypted entry recovery")
             self._set_status("Update failed")

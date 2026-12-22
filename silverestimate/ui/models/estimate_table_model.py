@@ -76,6 +76,7 @@ class EstimateTableModel(QAbstractTableModel):
         """
         super().__init__(parent)
         self._rows: list[EstimateEntryRowState] = []
+        self._before_edit: tuple[int, EstimateEntryRowState] | None = None
         self._numeric_font_cache: QFont | None = None
         self._numeric_font_cache_key: str | None = None
 
@@ -310,6 +311,7 @@ class EstimateTableModel(QAbstractTableModel):
             old_value = self.data(index, Qt.ItemDataRole.DisplayRole)
 
             # Update the row
+            self._before_edit = (row_idx, old_row)
             self._rows[row_idx] = new_row
 
             # Emit standard signal
@@ -484,6 +486,12 @@ class EstimateTableModel(QAbstractTableModel):
         if 0 <= row_idx < len(self._rows):
             return self._rows[row_idx]
         return None
+
+    def undo_edit(self) -> None:
+        """Put the row back as it was; only for whoever is told of the edit."""
+        if self._before_edit is not None:
+            self.set_row(*self._before_edit)
+            self._before_edit = None
 
     def set_row(self, row_idx: int, row_data: EstimateEntryRowState) -> bool:
         """Set the row data at the given index.

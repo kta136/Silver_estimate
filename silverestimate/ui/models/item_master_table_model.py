@@ -16,7 +16,7 @@ from silverestimate.domain.numeric_policy import (
     PURITY_PLACES,
     fixed_decimal,
 )
-from silverestimate.ui.models.table_sorting import insert_model_rows, sort_model_rows
+from silverestimate.ui.models.table_sorting import sort_model_rows
 
 WAGE_TYPE_LABELS = {"PC": "Per piece", "WT": "Per gram"}
 
@@ -125,18 +125,6 @@ class ItemMasterTableModel(QAbstractTableModel):
         if self._sort_column is not None and self._rows:
             self._sort_rows()
         self.endResetModel()
-
-    def append_rows(self, rows: list[object]) -> None:
-        column = self._sort_column
-        insert_model_rows(
-            self,
-            self._rows,
-            [self._normalize_row(row) for row in rows],
-            key=(lambda row: self._sort_key_for_row(row, column))
-            if column is not None
-            else None,
-            reverse=self._sort_order == Qt.SortOrder.DescendingOrder,
-        )
 
     def row_payload(self, row: int) -> dict[str, Any] | None:
         if 0 <= row < len(self._rows):

@@ -25,11 +25,10 @@ from PySide6.QtWidgets import (
 
 from silverestimate.domain.item_validation import ItemValidationError, validate_item
 from silverestimate.domain.numeric_policy import fixed_decimal
-from silverestimate.domain.pagination import ItemCursor, Page
 from silverestimate.infrastructure.latest_request_runner import LatestRequestRunner
-from silverestimate.infrastructure.paged_load_state import PagedLoadState
 from silverestimate.infrastructure.sqlite_worker import cancellable_sqlite_connection
-from silverestimate.persistence.items_repository import fetch_item_catalog_page
+from silverestimate.persistence.errors import StorageError
+from silverestimate.persistence.items_repository import fetch_item_catalog_rows
 from silverestimate.ui.display_formatting import count_label
 from silverestimate.ui.message_dialogs import (
     ask_save_discard,
@@ -51,26 +50,17 @@ from silverestimate.ui.toolbar_overflow import ToolbarOverflow
 class _ItemLoadRequest:
     connection_factory: Callable[[threading.Event | None], Any]
     search_term: str
-    cursor: ItemCursor | None
-    append: bool
 
 
-def _load_item_page(
-    request: _ItemLoadRequest,
-    cancel_event: threading.Event,
-) -> tuple[_ItemLoadRequest, Page[dict[str, Any], ItemCursor]]:
+def _load_items(
+    request: _ItemLoadRequest, cancel_event: threading.Event
+) -> tuple[str, list[dict[str, Any]]]:
     with cancellable_sqlite_connection(
         request.connection_factory, cancel_event
     ) as connection:
-        connection.execute("BEGIN")
-        page = fetch_item_catalog_page(
-            connection.cursor(),
-            request.search_term,
-            page_cursor=request.cursor,
-            include_total=not request.append,
-            limit=1000,
+        return request.search_term, fetch_item_catalog_rows(
+            connection.cursor(), request.search_term
         )
-    return request, page
 
 
 class ItemMasterWidget(QWidget):
@@ -87,17 +77,13 @@ class ItemMasterWidget(QWidget):
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(180)
         self._search_timer.timeout.connect(self.search_items)
-        self._item_page_state = PagedLoadState[dict[str, Any], ItemCursor]()
-        # The search the rows on screen belong to; Load More continues it.
-        self._loaded_term = ""
         self._load_runner = LatestRequestRunner(
-            _load_item_page,
+            _load_items,
             self,
             name="item-master-loader",
         )
-        self._load_runner.result.connect(self._handle_async_load_result)
-        self._load_runner.failed.connect(self._handle_async_load_error)
-        self._load_runner.settled.connect(self._finish_async_load)
+        self._load_runner.result.connect(self._show_loaded_items)
+        self._load_runner.failed.connect(self._show_load_error)
         self.init_ui()
         self.load_items()
 
@@ -382,9 +368,6 @@ class ItemMasterWidget(QWidget):
             0, Qt.SortOrder.AscendingOrder
         )
         self.items_table.setSortingEnabled(True)
-        self.items_table.horizontalHeader().setToolTip(
-            "Sort loaded rows only. Filters search all records. Up to 20,000 rows are displayed; narrow filters to see more."
-        )
         self.items_table.setAlternatingRowColors(True)
         self.items_table.setShowGrid(False)
         self.items_table.setColumnWidth(0, 110)
@@ -400,15 +383,6 @@ class ItemMasterWidget(QWidget):
         if selection_model:
             selection_model.selectionChanged.connect(lambda *_: self.on_item_selected())
         right_col.addWidget(self.items_table)
-
-        paging_row = QHBoxLayout()
-        paging_row.addStretch()
-        self.load_more_button = QPushButton("Load More")
-        self.load_more_button.setObjectName("ItemMasterSecondaryButton")
-        self.load_more_button.setVisible(False)
-        self.load_more_button.clicked.connect(self._load_more_items)
-        paging_row.addWidget(self.load_more_button)
-        right_col.addLayout(paging_row)
 
         split.addLayout(right_col, 1)
         form_scroll = QScrollArea()
@@ -585,48 +559,17 @@ class ItemMasterWidget(QWidget):
             else:
                 self.close()
 
-    def load_items(self, *, append: bool = False):
-        """Load the items that match the search box, or the next page of them."""
+    def load_items(self):
+        """Load every item that matches the search box, in the background."""
         if self._closed:
             return
-        if not append:
-            self._search_timer.stop()
-            self._loaded_term = self.search_edit.text().strip()
-            self._item_page_state.reset()
-            self.items_model.set_rows([])
-            self._item_count_label.setText("Loading…")
-            self.load_more_button.setVisible(False)
-        elif not self._item_page_state.has_more:
-            return
-
-        connection_factory = getattr(self.db_manager, "open_read_connection", None)
-        if callable(connection_factory):
-            request = _ItemLoadRequest(
-                connection_factory,
-                self._loaded_term,
-                self._item_page_state.cursor,
-                append,
+        self._search_timer.stop()
+        self.items_model.set_rows([])
+        self._item_count_label.setText("Loading…")
+        self._load_runner.submit(
+            _ItemLoadRequest(
+                self.db_manager.open_read_connection, self.search_edit.text().strip()
             )
-            self.load_more_button.setEnabled(False)
-            self._load_runner.submit(request)
-            return
-
-        try:
-            page = self._load_items_sync(self._loaded_term)
-        except Exception as exc:
-            QMessageBox.warning(
-                self,
-                "Items Not Loaded",
-                with_details("The item list could not be loaded.", exc),
-            )
-            self.logger.warning(
-                "Failed to load item master rows: %s", exc, exc_info=True
-            )
-            return
-        self._apply_loaded_items(
-            page,
-            search_term=self._loaded_term,
-            append=append,
         )
 
     def _schedule_search(self, *_args) -> None:
@@ -639,40 +582,7 @@ class ItemMasterWidget(QWidget):
         """Search for items based on the search term."""
         self.load_items()
 
-    def _load_more_items(self) -> None:
-        self.load_items(append=True)
-
-    def _load_items_sync(self, search_term: str) -> Page[dict[str, Any], ItemCursor]:
-        getter = getattr(self.db_manager, "search_items_page", None)
-        if callable(getter):
-            return cast(
-                Page[dict[str, Any], ItemCursor],
-                getter(
-                    search_term,
-                    cursor=self._item_page_state.cursor,
-                    limit=1000,
-                ),
-            )
-        rows = (
-            self.db_manager.search_items(search_term)
-            if search_term
-            else self.db_manager.get_all_items()
-        )
-        converted = tuple(dict(row) for row in rows[:1000])
-        return Page(converted, len(rows), None)
-
-    def _handle_async_load_result(self, _generation: int, value: object) -> None:
-        request, page = cast(
-            tuple[_ItemLoadRequest, Page[dict[str, Any], ItemCursor]],
-            value,
-        )
-        self._apply_loaded_items(
-            page,
-            search_term=request.search_term,
-            append=request.append,
-        )
-
-    def _handle_async_load_error(self, _generation: int, error: object) -> None:
+    def _show_load_error(self, _generation: int, error: object) -> None:
         QMessageBox.warning(
             self,
             "Items Not Loaded",
@@ -680,58 +590,27 @@ class ItemMasterWidget(QWidget):
         )
         self.logger.warning("Failed to load item master rows: %s", error)
 
-    def _finish_async_load(self, _generation: int) -> None:
-        self.load_more_button.setEnabled(True)
-
-    def _apply_loaded_items(
-        self,
-        page: Page[dict[str, Any], ItemCursor],
-        *,
-        search_term: str,
-        append: bool,
-    ) -> None:
-        self._item_page_state.apply(page, append=append)
-        loaded_items = self._item_page_state.last_page_rows
+    def _show_loaded_items(self, _generation: int, value: object) -> None:
+        search_term, items = cast(tuple[str, list[object]], value)
         table = self.items_table
-        model = self.items_model
         table.setUpdatesEnabled(False)
         table.blockSignals(True)
         try:
-            if append:
-                model.append_rows(cast(list[object], loaded_items))
-            else:
-                self._choose_order(bool(search_term))
-                model.set_rows(cast(list[object], loaded_items))
+            self._choose_order(bool(search_term))
+            self.items_model.set_rows(items)
         finally:
             table.blockSignals(False)
             table.setUpdatesEnabled(True)
             table.viewport().update()
 
-        count = self._item_page_state.loaded
-        total = self._item_page_state.total
-        noun = "match" if search_term else "item"
-        plural = "matches" if search_term else "items"
-        if total is None:
-            summary = f"{count_label(count, noun, plural)} loaded"
-        elif count >= total:
-            summary = (
-                "No matches"
-                if search_term and total == 0
-                else count_label(total, noun, plural)
-            )
+        if search_term:
+            summary = count_label(len(items), "match", "matches")
         else:
-            # Sorting reorders only what is on screen, which matters
-            # only while part of the list is still unloaded.
-            summary = f"Showing {count} of {total} {plural} · sorted as shown"
-        if self._item_page_state.limit_reached:
-            summary += " · Display limit reached; narrow the search"
+            summary = count_label(len(items), "item")
+        if search_term and not items:
+            summary = "No matches"
         self._item_count_label.setText(summary)
-        self.load_more_button.setVisible(self._item_page_state.has_more)
-        self.load_more_button.setEnabled(True)
-        self.show_status(
-            summary,
-            2000,
-        )
+        self.show_status(summary, 2000)
 
     def _choose_order(self, searching: bool) -> None:
         """List a search with its best matches first, and the catalog by code.
@@ -912,37 +791,31 @@ class ItemMasterWidget(QWidget):
             self._show_form_error(str(exc), self._field_for_error(str(exc)))
             return
 
-        if self.db_manager.get_item_by_code(validated.code):
-            self._show_form_error(
-                f"Code '{validated.code}' is already in use. Pick it in the list "
-                "to edit that item, or enter a different code.",
-                self.code_edit,
+        try:
+            if self.db_manager.get_item_by_code(validated.code):
+                self._show_form_error(
+                    f"Code '{validated.code}' is already in use. Pick it in the list "
+                    "to edit that item, or enter a different code.",
+                    self.code_edit,
+                )
+                return
+            self._clear_form_error()
+            self.db_manager.add_item(
+                validated.code,
+                validated.name,
+                validated.purity,
+                validated.wage_type,
+                validated.wage_rate,
+                tunch=validated.tunch,
             )
-            return
-        self._clear_form_error()
-
-        success = self.db_manager.add_item(
-            validated.code,
-            validated.name,
-            validated.purity,
-            validated.wage_type,
-            validated.wage_rate,
-            tunch=validated.tunch,
-        )
-        if success:
-            self.notify(f"Item '{validated.code}' added.", 3000)
-            self._clean_form = self._form_values()
-            self._set_form_cleared(clear_selection=True)
-            self.load_items()
-        else:
+        except StorageError as exc:
             QMessageBox.critical(
                 self,
                 "Item Not Added",
-                with_details(
-                    f"Item '{validated.code}' could not be added.",
-                    getattr(self.db_manager, "last_error", None),
-                ),
+                with_details(f"Item '{validated.code}' could not be added.", exc),
             )
+            return
+        self._finish_change(f"Item '{validated.code}' added.")
 
     def update_item(self):
         """Update an existing item in the database."""
@@ -967,28 +840,32 @@ class ItemMasterWidget(QWidget):
             return
         self._clear_form_error()
 
-        success = self.db_manager.update_item(
-            validated.code,
-            validated.name,
-            validated.purity,
-            validated.wage_type,
-            validated.wage_rate,
-            tunch=validated.tunch,
-        )
-        if success:
-            self.notify(f"Item '{validated.code}' saved.", 3000)
-            self._clean_form = self._form_values()
-            self._set_form_cleared(clear_selection=True)
-            self.load_items()
-        else:
+        try:
+            self.db_manager.update_item(
+                validated.code,
+                validated.name,
+                validated.purity,
+                validated.wage_type,
+                validated.wage_rate,
+                tunch=validated.tunch,
+            )
+        except StorageError as exc:
             QMessageBox.critical(
                 self,
                 "Item Not Saved",
                 with_details(
-                    f"Changes to item '{validated.code}' could not be saved.",
-                    getattr(self.db_manager, "last_error", None),
+                    f"Changes to item '{validated.code}' could not be saved.", exc
                 ),
             )
+            return
+        self._finish_change(f"Item '{validated.code}' saved.")
+
+    def _finish_change(self, message: str) -> None:
+        """Report a stored change, empty the form and show the list as it is now."""
+        self.notify(message, 3000)
+        self._clean_form = self._form_values()
+        self._set_form_cleared(clear_selection=True)
+        self.load_items()
 
     def delete_item(self):
         """Delete an item from the database."""
@@ -1009,21 +886,16 @@ class ItemMasterWidget(QWidget):
             ),
             action_label="Delete Item",
         ):
-            success = self.db_manager.delete_item(code)
-            if success:
-                self.notify(f"Item '{code}' deleted.", 3000)
-                self._clean_form = self._form_values()
-                self._set_form_cleared(clear_selection=True)
-                self.load_items()
-            else:
+            try:
+                self.db_manager.delete_item(code)
+            except StorageError as exc:
                 QMessageBox.critical(
                     self,
                     "Item Not Deleted",
-                    with_details(
-                        f"Item '{code}' could not be deleted.",
-                        getattr(self.db_manager, "last_error", None),
-                    ),
+                    with_details(f"Item '{code}' could not be deleted.", exc),
                 )
+                return
+            self._finish_change(f"Item '{code}' deleted.")
 
     def keyPressEvent(self, event):
         """Handle key press events."""

@@ -8,7 +8,6 @@ from typing import Callable
 import pytest
 from PySide6.QtCore import QDate, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QPainter, QPixmap
-from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from silverestimate.controllers import startup_controller as startup_module
@@ -32,7 +31,8 @@ from silverestimate.ui.estimate_entry_logic.constants import (
 )
 from silverestimate.ui.login_dialog import LoginDialog
 from silverestimate.ui.main_window import MainWindow
-from silverestimate.ui.print_preview_dialog import PrintPreviewDialog
+from silverestimate.ui.print_manager import PrintManager
+from silverestimate.ui.print_preview import PrintPreviewDialog
 from tests.factories import (
     estimate_totals,
     insert_silver_bar,
@@ -222,7 +222,7 @@ def smoke_environment(monkeypatch, settings_stub, tmp_path, qt_application_state
         "silverestimate.ui.estimate_history.QMessageBox", _MessageBoxStub
     )
     for message_box_target in (
-        "silverestimate.ui.print_preview_output.QMessageBox",
+        "silverestimate.ui.print_preview.QMessageBox",
         "silverestimate.ui.settings_dialog.QMessageBox",
     ):
         monkeypatch.setattr(message_box_target, _MessageBoxStub)
@@ -322,7 +322,7 @@ def _seed_smoke_database(db_manager) -> None:
         ("BAR001", "Silver Bar", 99.9, "WT", 0.0),
     ]
     for row in item_rows:
-        assert db_manager.items_repo.add_item(*row)
+        db_manager.items_repo.add_item(*row)
 
     estimate_one_regular = regular_item(
         code="RING001",
@@ -349,7 +349,7 @@ def _seed_smoke_database(db_manager) -> None:
         fine=2.775,
         wage_type="PC",
     )
-    assert db_manager.estimates_repo.save_estimate_atomic(
+    db_manager.estimates_repo.save_estimate_atomic(
         voucher_no="1",
         date="2026-01-15",
         silver_rate=75000.0,
@@ -362,7 +362,7 @@ def _seed_smoke_database(db_manager) -> None:
             net_wage=2705.0,
             note="Smoke estimate one",
         ),
-    ).success
+    )
 
     estimate_two_regular = regular_item(
         code="NECK001",
@@ -388,7 +388,7 @@ def _seed_smoke_database(db_manager) -> None:
         wage=0.0,
         fine=4.995,
     )
-    assert db_manager.estimates_repo.save_estimate_atomic(
+    db_manager.estimates_repo.save_estimate_atomic(
         voucher_no="2",
         date="2026-01-16",
         silver_rate=75250.0,
@@ -401,21 +401,17 @@ def _seed_smoke_database(db_manager) -> None:
             net_wage=6094.0,
             note="Smoke estimate two",
         ),
-    ).success
+    )
 
     available_bar_id = insert_silver_bar(db_manager, "2", 40.0, 99.9)
     active_bar_id = insert_silver_bar(db_manager, "2", 35.0, 99.5)
     issued_bar_id = insert_silver_bar(db_manager, "2", 25.0, 99.0)
-    active_list_id = (
-        db_manager.add_bars_to_list([active_bar_id], note="Smoke active list")
-        .unwrap()
-        .list_id
-    )
-    issued_list = db_manager.add_bars_to_list(
-        [issued_bar_id], note="Smoke issued list"
-    ).unwrap()
+    active_list_id = db_manager.add_bars_to_list(
+        [active_bar_id], note="Smoke active list"
+    ).list_id
+    issued_list = db_manager.add_bars_to_list([issued_bar_id], note="Smoke issued list")
     issued_list_id = issued_list.list_id
-    db_manager.issue_printed_list(issued_list_id, issued_list.signature).unwrap()
+    db_manager.issue_printed_list(issued_list_id, issued_list.signature)
 
     deterministic_updates = (
         (
@@ -510,19 +506,7 @@ def _capture_print_preview_screen(
     parent_widget,
     capture: _SmokeCapture,
 ) -> None:
-    from silverestimate.ui.estimate_print_document import EstimatePrintDocument
-    from silverestimate.ui.print_payload_builder import PrintPreviewPayload
-    from silverestimate.ui.print_preview_controller import (
-        PrintPreviewController,
-    )
-
     captured = {"done": False}
-
-    def render_document(printer, document) -> None:
-        assert isinstance(document, EstimatePrintDocument)
-        painter = QPainter(printer)
-        painter.drawText(20, 40, "Smoke Estimate 100")
-        painter.end()
 
     def capture_and_close(remaining: int = 100) -> None:
         preview = next(
@@ -546,29 +530,13 @@ def _capture_print_preview_screen(
             if isinstance(widget, PrintPreviewDialog):
                 widget.reject()
 
-    payload = PrintPreviewPayload(
-        document=EstimatePrintDocument.from_mapping(
-            {
-                "header": {
-                    "voucher_no": "100",
-                    "date": "2026-07-26",
-                    "silver_rate": 100,
-                },
-                "items": [],
-            }
-        ),
-        title="Print Preview - Smoke Estimate 100",
-        document_kind="estimate",
-        identifier="100",
-        suggested_filename="Smoke-Estimate-100.pdf",
-    )
-    controller = PrintPreviewController(
-        printer=QPrinter(QPrinter.PrinterMode.ScreenResolution),
-        render_document=render_document,
+    manager = PrintManager()
+    payload = manager.estimate_payload(
+        {"header": {"voucher_no": "100", "silver_rate": 100}, "items": []}
     )
     QTimer.singleShot(0, capture_and_close)
     QTimer.singleShot(3000, force_close_preview)
-    controller.open_preview(payload, parent_widget=parent_widget)
+    manager.show_preview(payload, parent_widget)
     assert captured["done"]
 
 
@@ -601,10 +569,8 @@ def test_full_startup_smoke_with_seeded_database_and_screenshots(
     window = None
     open_dialogs = []
     try:
-        seeded_codes = {
-            dict(row)["code"] for row in reopened_db.items_repo.get_all_items()
-        }
-        assert {"RING001", "NECK001", "BRAC001", "ANKL001", "BAR001"} <= seeded_codes
+        seeded_codes = {"RING001", "NECK001", "BRAC001", "ANKL001", "BAR001"}
+        assert set(reopened_db.get_items_by_codes(seeded_codes)) == seeded_codes
         assert reopened_db.estimates_repo.get_estimate_by_voucher("1") is not None
         assert reopened_db.estimates_repo.get_estimate_by_voucher("2") is not None
 
@@ -675,7 +641,7 @@ def test_full_startup_smoke_with_seeded_database_and_screenshots(
 
         from silverestimate.ui.estimate_history import EstimateHistoryDialog
 
-        history_dialog = EstimateHistoryDialog(reopened_db, window, parent=window)
+        history_dialog = EstimateHistoryDialog(reopened_db, parent=window)
         qtbot.addWidget(history_dialog)
         open_dialogs.append(history_dialog)
         _show_and_capture_dialog(
@@ -686,10 +652,9 @@ def test_full_startup_smoke_with_seeded_database_and_screenshots(
             width=1000,
             height=680,
         )
-        history_dialog._cancel_active_loads()
-        history_rows = history_dialog._load_estimates_sync()
-        history_dialog._populate_table(history_rows)
-        assert history_dialog.estimates_model.rowCount() >= 2
+        _wait_for(
+            lambda: history_dialog.estimates_model.rowCount() >= 2, qtbot, timeout=3000
+        )
         visible_vouchers = {
             history_dialog.estimates_model.row_payload(row).voucher_no
             for row in range(history_dialog.estimates_model.rowCount())
@@ -720,7 +685,7 @@ def test_full_startup_smoke_with_seeded_database_and_screenshots(
         )
         assert settings_dialog.sidebar.count() >= 6
 
-        font_dialog = CustomFontDialog(window.print_font, parent=window)
+        font_dialog = CustomFontDialog(QFont("Arial", 8), parent=window)
         qtbot.addWidget(font_dialog)
         open_dialogs.append(font_dialog)
         _show_and_capture_dialog(

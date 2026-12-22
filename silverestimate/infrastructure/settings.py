@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from enum import StrEnum
-from typing import Any, Protocol, cast
+from typing import Any
 
 from PySide6.QtCore import QSettings
 
@@ -54,76 +54,17 @@ class SettingsKey(StrEnum):
     LOGGING_CLEANUP_DAYS = "logging/cleanup_days"
 
 
-class RawSettingsBackend(Protocol):
-    """QSettings-shaped backend isolated behind :class:`ApplicationSettings`."""
-
-    def value(  # noqa: A002 - mirrors QSettings
-        self,
-        key: str,
-        default: Any = None,
-        type: Any = None,
-        **kwargs: Any,
-    ) -> Any: ...
-
-    def setValue(self, key: str, value: Any) -> None: ...
-
-    def remove(self, key: str) -> None: ...
-
-    def sync(self) -> Any: ...
-
-
-class SettingsReader(Protocol):
-    """Typed read-only settings boundary used by production consumers."""
-
-    def read(self, key: SettingsKey, default: object = None) -> object: ...
-
-    def get_bool(self, key: SettingsKey, default: bool = False) -> bool: ...
-
-    def get_int(
-        self,
-        key: SettingsKey,
-        default: int = 0,
-        *,
-        minimum: int | None = None,
-        maximum: int | None = None,
-    ) -> int: ...
-
-    def get_float(
-        self,
-        key: SettingsKey,
-        default: float = 0.0,
-        *,
-        minimum: float | None = None,
-        maximum: float | None = None,
-    ) -> float: ...
-
-    def get_text(self, key: SettingsKey, default: str = "") -> str: ...
-
-    def contains(self, key: SettingsKey) -> bool: ...
-
-
-class SettingsStore(SettingsReader, Protocol):
-    """Typed writable settings boundary used by production consumers."""
-
-    def set(self, key: SettingsKey, value: object) -> None: ...
-
-    def remove(self, key: SettingsKey) -> None: ...
-
-    def sync(self) -> Any: ...
-
-
 class ApplicationSettings:
     """Normalize QSettings values and enforce the current settings schema."""
 
     def __init__(
         self,
-        backend: RawSettingsBackend | None = None,
+        backend: QSettings | None = None,
         *,
         migrate: bool = True,
     ) -> None:
-        self._backend = cast(
-            RawSettingsBackend,
-            backend or QSettings(SETTINGS_ORG, SETTINGS_APP),
+        self._backend = (
+            QSettings(SETTINGS_ORG, SETTINGS_APP) if backend is None else backend
         )
         if migrate:
             migrate_settings(self._backend)
@@ -190,11 +131,7 @@ class ApplicationSettings:
         return str(value)
 
     def contains(self, key: SettingsKey) -> bool:
-        contains = getattr(self._backend, "contains", None)
-        if callable(contains):
-            return bool(contains(str(key)))
-        sentinel = object()
-        return self._backend.value(str(key), sentinel) is not sentinel
+        return self._backend.contains(str(key))
 
     def set(self, key: SettingsKey, value: object) -> None:
         self._backend.setValue(str(key), value)
@@ -202,85 +139,18 @@ class ApplicationSettings:
     def remove(self, key: SettingsKey) -> None:
         self._backend.remove(str(key))
 
-    def sync(self) -> Any:
-        return self._backend.sync()
-
-    def clear(self) -> None:
-        clear = getattr(self._backend, "clear", None)
-        if callable(clear):
-            clear()
-
-    # Compatibility for tests and transitional external integrations. Production
-    # modules use the typed methods above; architecture tests enforce that rule.
-    def value(  # noqa: A002 - mirrors QSettings
-        self,
-        key: str | SettingsKey,
-        defaultValue: object = None,
-        type: type | None = None,
-    ) -> object:
-        raw = self._backend.value(str(key), defaultValue)
-        if type is None or raw is None:
-            return raw
-        if type is bool:
-            return self._coerce_compat_bool(raw, defaultValue)
-        try:
-            return type(raw)
-        except TypeError, ValueError:
-            return defaultValue
-
-    def setValue(self, key: str | SettingsKey, value: object) -> None:
-        self._backend.setValue(str(key), value)
-
-    def allKeys(self) -> list[str]:
-        all_keys = getattr(self._backend, "allKeys", None)
-        return list(all_keys()) if callable(all_keys) else []
-
-    @staticmethod
-    def _coerce_compat_bool(value: object, default: object) -> bool:
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, str):
-            return value.strip().lower() in {"1", "true", "yes", "on", "enabled"}
-        if value is None:
-            return bool(default) if isinstance(default, bool) else False
-        return bool(value)
+    def sync(self) -> None:
+        self._backend.sync()
 
 
-def as_settings_store(
-    settings: ApplicationSettings | SettingsStore | RawSettingsBackend,
-    *,
-    migrate: bool = False,
-) -> ApplicationSettings:
-    """Return a typed store for a production or in-memory QSettings backend."""
-    if isinstance(settings, ApplicationSettings):
-        return settings
-    return ApplicationSettings(cast(RawSettingsBackend, settings), migrate=migrate)
-
-
-def as_settings_reader(
-    settings: SettingsReader | RawSettingsBackend,
-    *,
-    migrate: bool = False,
-) -> SettingsReader:
-    """Return a typed reader for typed stores or QSettings-shaped test backends."""
-    if callable(getattr(settings, "get_bool", None)) and callable(
-        getattr(settings, "read", None)
-    ):
-        return cast(SettingsReader, settings)
-    return ApplicationSettings(
-        cast(RawSettingsBackend, settings),
-        migrate=migrate,
-    )
-
-
-def _stored_flag(backend: RawSettingsBackend, key: str, default: bool) -> bool:
+def _stored_flag(backend: QSettings, key: str, default: bool) -> bool:
     value = backend.value(key, default)
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "on", "enabled"}
     return bool(value)
 
 
-def _migrate_to_v3(backend: RawSettingsBackend) -> None:
+def _migrate_to_v3(backend: QSettings) -> None:
     """Replace the four logging switches of v4.07 and earlier with one level."""
     old_keys = {
         "logging/debug_mode": False,
@@ -288,8 +158,7 @@ def _migrate_to_v3(backend: RawSettingsBackend) -> None:
         "logging/enable_critical": True,
         "logging/enable_debug": True,
     }
-    missing = object()
-    if any(backend.value(key, missing) is not missing for key in old_keys):
+    if any(backend.contains(key) for key in old_keys):
         if _stored_flag(backend, "logging/debug_mode", False):
             level = "detailed"
         elif _stored_flag(backend, "logging/enable_info", True):
@@ -303,10 +172,10 @@ def _migrate_to_v3(backend: RawSettingsBackend) -> None:
 
 # Versions 1 and 2 are stamped only: every install already ran them, and a
 # new install starts from the same defaults the code uses.
-_MIGRATIONS: dict[int, Callable[[RawSettingsBackend], None]] = {3: _migrate_to_v3}
+_MIGRATIONS: dict[int, Callable[[QSettings], None]] = {3: _migrate_to_v3}
 
 
-def migrate_settings(backend: RawSettingsBackend) -> int:
+def migrate_settings(backend: QSettings) -> int:
     """Apply ordered forward-only settings migrations and return the version."""
     version = _read_schema_version(backend)
     if version >= SETTINGS_SCHEMA_VERSION:
@@ -320,8 +189,8 @@ def migrate_settings(backend: RawSettingsBackend) -> int:
     return SETTINGS_SCHEMA_VERSION
 
 
-def _read_schema_version(backend: RawSettingsBackend) -> int:
-    raw = backend.value(str(SettingsKey.SCHEMA_VERSION), 0)
+def _read_schema_version(backend: QSettings) -> int:
+    raw: Any = backend.value(str(SettingsKey.SCHEMA_VERSION), 0)
     try:
         return max(0, int(raw))
     except TypeError, ValueError:
@@ -335,14 +204,8 @@ def get_app_settings() -> ApplicationSettings:
 
 __all__ = [
     "ApplicationSettings",
-    "QSettings",
-    "RawSettingsBackend",
     "SETTINGS_SCHEMA_VERSION",
     "SettingsKey",
-    "SettingsReader",
-    "SettingsStore",
-    "as_settings_reader",
-    "as_settings_store",
     "get_app_settings",
     "migrate_settings",
 ]

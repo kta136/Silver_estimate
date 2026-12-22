@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from silverestimate.infrastructure.db_session import ConnectionThreadGuard
-from silverestimate.infrastructure.item_cache import ItemCacheController
 from silverestimate.persistence.database_driver import (
     SQLCIPHER_SALT_BYTES,
     Connection,
@@ -25,7 +24,6 @@ from silverestimate.persistence.database_driver import (
     DatabaseAuthenticationError,
     DatabaseError,
     DriverIdentity,
-    Error,
     ReadConnection,
     SqlCipherConnectionBroker,
     export_database,
@@ -33,6 +31,7 @@ from silverestimate.persistence.database_driver import (
 from silverestimate.persistence.database_repository_facade import (
     DatabaseRepositoryFacadeMixin,
 )
+from silverestimate.persistence.errors import storage_errors, write_transaction
 from silverestimate.persistence.storage_metadata import (
     KDF_MEMORY_COST_KIB,
     KDF_PARALLELISM,
@@ -104,11 +103,9 @@ class DatabaseManager(DatabaseRepositoryFacadeMixin):
         if len(device_secret) != crypto_utils.DEVICE_BINDING_BYTES:
             raise ValueError("A valid 32-byte device-binding secret is required")
         self._device_secret = bytes(device_secret)
-        self.last_error: str | None = None
         self.conn: Connection | None = None
         self.cursor: Cursor | None = None
         self._session = ConnectionThreadGuard(logger=self.logger)
-        self._item_cache_controller = ItemCacheController(logger=self.logger)
         self._items_repo: ItemsRepository | None = None
         self._estimates_repo: EstimatesRepository | None = None
         self._silver_bar_query_repo: SilverBarQueryRepository | None = None
@@ -304,10 +301,6 @@ class DatabaseManager(DatabaseRepositoryFacadeMixin):
             self._silver_bar_command_repo = SilverBarCommandRepository(self)
         return self._silver_bar_command_repo
 
-    @property
-    def item_cache_controller(self):
-        return self._item_cache_controller
-
     def _derive_bound_key(self, password: str, salt: bytes) -> bytes:
         return crypto_utils.derive_device_bound_key(
             password,
@@ -463,9 +456,7 @@ class DatabaseManager(DatabaseRepositoryFacadeMixin):
             self.cursor = None
             self._session.clear()
 
-    def drop_tables(self) -> bool:
-        if self.conn is None or self.cursor is None:
-            return False
+    def drop_tables(self) -> None:
         tables = (
             "estimate_draft",
             "kept_drafts",
@@ -478,16 +469,12 @@ class DatabaseManager(DatabaseRepositoryFacadeMixin):
             "bar_list_numbers",
             "schema_version",
         )
-        try:
-            self.conn.execute("BEGIN TRANSACTION")
+        with (
+            storage_errors(self.logger, "Could not delete the data"),
+            write_transaction(self) as cursor,
+        ):
             for table in tables:
-                self.cursor.execute(f"DROP TABLE IF EXISTS {table}")
-            self.conn.commit()
-            return True
-        except Error:
-            self.conn.rollback()
-            self.logger.exception("Database error dropping tables")
-            return False
+                cursor.execute(f"DROP TABLE IF EXISTS {table}")
 
     def create_encrypted_backup(
         self, destination: str | Path | None = None

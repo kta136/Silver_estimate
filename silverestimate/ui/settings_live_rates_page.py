@@ -18,9 +18,8 @@ from PySide6.QtWidgets import (
 )
 
 from silverestimate.infrastructure.settings import (
+    ApplicationSettings,
     SettingsKey,
-    SettingsStore,
-    as_settings_store,
 )
 
 
@@ -35,9 +34,11 @@ class LiveRatesSettingsPage(QWidget):
     changed = Signal()
     refresh_requested = Signal()
 
-    def __init__(self, settings: SettingsStore, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, settings: ApplicationSettings, parent: QWidget | None = None
+    ) -> None:
         super().__init__(parent)
-        self._settings = as_settings_store(settings)
+        self._settings = settings
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)

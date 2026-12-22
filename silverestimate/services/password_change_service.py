@@ -8,6 +8,11 @@ from enum import Enum, auto
 from typing import Callable, Literal
 
 from silverestimate.infrastructure.app_constants import MIN_PASSWORD_LENGTH
+from silverestimate.persistence.database_manager import (
+    DatabaseManager,
+    MaintenanceOutcome,
+    MaintenanceStatus,
+)
 from silverestimate.security import credential_store
 from silverestimate.security.credential_store import CredentialStoreError
 from silverestimate.services import auth_service
@@ -67,11 +72,11 @@ class PasswordChangeActions:
     delete_credential: Callable[[str], None]
     verify_password: Callable[[str, str], bool]
     hash_password: Callable[[str], str | None]
-    change_database_password: Callable[[str], object]
+    change_database_password: Callable[[str], MaintenanceOutcome]
 
 
 def default_password_change_actions(
-    database_provider: Callable[[], object | None],
+    database: DatabaseManager,
 ) -> PasswordChangeActions:
     """Create production password dependencies with dynamic module dispatch."""
 
@@ -95,10 +100,7 @@ def default_password_change_actions(
             password,
             logger=LOGGER,
         ),
-        change_database_password=lambda password: _change_database_password(
-            database_provider,
-            password,
-        ),
+        change_database_password=database.change_passwords,
     )
 
 
@@ -182,19 +184,10 @@ class PasswordChangeService:
                 stored_backup_hash,
             )
             outcome = self._actions.change_database_password(request.new_main_password)
-            outcome_status = getattr(getattr(outcome, "status", None), "name", "")
-            if outcome_status != "SUCCESS":
-                if outcome_status == "ROLLED_BACK":
-                    self._delete_transitional_credentials()
+            if outcome.status is MaintenanceStatus.ROLLED_BACK:
+                self._delete_transitional_credentials()
                 return PasswordChangeResult(
-                    PasswordChangeStatus.ROLLED_BACK
-                    if outcome_status == "ROLLED_BACK"
-                    else PasswordChangeStatus.FAILED,
-                    str(
-                        getattr(
-                            outcome, "message", "Password change requires recovery."
-                        )
-                    ),
+                    PasswordChangeStatus.ROLLED_BACK, outcome.message
                 )
 
             database_changed = True
@@ -206,7 +199,7 @@ class PasswordChangeService:
             LOGGER.info("Main and recovery passwords changed")
             return PasswordChangeResult(
                 PasswordChangeStatus.SUCCESS,
-                str(getattr(outcome, "message", "Passwords updated.")),
+                outcome.message,
                 clear_fields=(
                     "current_password",
                     "new_main_password",
@@ -301,19 +294,6 @@ class PasswordChangeService:
             except CredentialStoreError:
                 # Harmless leftover; the next sign-in clears it.
                 LOGGER.warning("Could not clear temporary credential %s", kind)
-
-
-def _change_database_password(
-    database_provider: Callable[[], object | None],
-    password: str,
-) -> object:
-    database = database_provider()
-    if database is None:
-        raise RuntimeError("Encrypted database connection is unavailable")
-    change_passwords = getattr(database, "change_passwords", None)
-    if not callable(change_passwords):
-        raise RuntimeError("Database password change is unavailable")
-    return change_passwords(password)
 
 
 __all__ = [

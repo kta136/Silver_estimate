@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import types
-from pathlib import Path
-from typing import Any, cast
+import logging
 
 import pytest
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QMainWindow
 
+from silverestimate.controllers import startup_controller
 from silverestimate.controllers.startup_controller import StartupResult, StartupStatus
 from silverestimate.infrastructure import application as application_module
 from silverestimate.infrastructure.application import (
@@ -14,138 +15,78 @@ from silverestimate.infrastructure.application import (
     StartupError,
 )
 from silverestimate.infrastructure.logger import DEFAULT_BACKUP_DAYS
+from silverestimate.persistence.database_manager import DatabaseManager
 
 
-class StubLogger:
+class _StartUp:
+    """What the real start-up did, and what sign-in should answer."""
+
     def __init__(self) -> None:
-        self.records: list[tuple[str, str, dict]] = []
-
-    def _record(self, level: str, message: str, *args, **kwargs) -> None:
-        if args:
-            try:
-                message = message % args
-            except Exception:
-                message = f"{message} {args}"
-        self.records.append((level, message, kwargs))
-
-    def info(self, message: str, *args, **kwargs) -> None:
-        self._record("info", message, *args, **kwargs)
-
-    def debug(self, message: str, *args, **kwargs) -> None:
-        self._record("debug", message, *args, **kwargs)
-
-    def warning(self, message: str, *args, **kwargs) -> None:
-        self._record("warning", message, *args, **kwargs)
-
-    def error(self, message: str, *args, **kwargs) -> None:
-        self._record("error", message, *args, **kwargs)
-
-    def critical(self, message: str, *args, **kwargs) -> None:
-        self._record("critical", message, *args, **kwargs)
+        self.result = StartupResult(status=StartupStatus.CANCELLED)
+        self.log_config = {
+            "debug_mode": False,
+            "enable_info": True,
+            "enable_error": True,
+            "enable_debug": False,
+            "cleanup_days": 7,
+            "auto_cleanup": False,
+        }
+        self.log_setups: list[dict] = []
+        self.configured = 0
+        self.messages: list[tuple[str, str]] = []
 
 
 @pytest.fixture
-def stub_qt(monkeypatch):
-    bootstrap_calls: list[str] = []
+def start_up(tmp_path, monkeypatch, qt_application_state):
+    """Run the builder on the real QApplication, away from this PC's own data."""
+    state = _StartUp()
+    state.log_config["log_dir"] = str(tmp_path / "logs")
 
-    class StubQtCore:
-        handler = None
+    def setup_logging(**kwargs):
+        state.log_setups.append(kwargs)
+        return logging.getLogger("test.application_builder")
 
-        @staticmethod
-        def qInstallMessageHandler(handler):
-            StubQtCore.handler = handler
+    def configure_qt():
+        state.configured += 1
 
-    class StubQApplication:
-        instance_ref = None
-        set_attrs: list[int] = []
-        exec_result = 0
-
-        def __init__(self, args):
-            type(self).instance_ref = self
-            self.args = list(args)
-            self.icon = None
-            self.exec_calls = 0
-            self.style = None
-            self.palette = None
-            self.stylesheet = ""
-
-        @classmethod
-        def instance(cls):
-            return cls.instance_ref
-
-        @classmethod
-        def setAttribute(cls, attr):
-            cls.set_attrs.append(attr)
-
-        def setWindowIcon(self, icon):
-            self.icon = icon
-
-        def setStyle(self, style):
-            self.style = style
-
-        def setPalette(self, palette):
-            self.palette = palette
-
-        def setStyleSheet(self, stylesheet):
-            self.stylesheet = stylesheet
-
-        def exec(self):
-            self.exec_calls += 1
-            return type(self).exec_result
-
-    class StubMessageBox:
-        last_call = None
-
-        @staticmethod
-        def critical(parent, title, message):
-            StubMessageBox.last_call = (parent, title, message)
-
-    def configure_qt_before_application():
-        bootstrap_calls.append("configured")
-
-    monkeypatch.setattr(application_module, "QtCore", StubQtCore)
-    monkeypatch.setattr(application_module, "QApplication", StubQApplication)
-    monkeypatch.setattr(application_module, "QMessageBox", StubMessageBox)
+    monkeypatch.setattr(application_module, "DB_PATH", str(tmp_path / "shop.db"))
+    monkeypatch.setattr(application_module, "get_log_config", lambda: state.log_config)
+    monkeypatch.setattr(application_module, "setup_logging", setup_logging)
+    # These act on the whole process, which the test run shares.
+    monkeypatch.setattr(application_module, "qInstallMessageHandler", lambda _: None)
+    monkeypatch.setattr(application_module, "set_app_user_model_id", lambda _: None)
     monkeypatch.setattr(
-        application_module.qt_bootstrap,
-        "configure_qt_before_application",
-        configure_qt_before_application,
+        application_module.qt_bootstrap, "configure_qt_before_application", configure_qt
     )
-    monkeypatch.setattr(application_module, "set_app_user_model_id", lambda *_: None)
-    StubQApplication.bootstrap_calls = bootstrap_calls
-    return StubQApplication, StubMessageBox
+    monkeypatch.setattr(
+        application_module.QMessageBox,
+        "critical",
+        lambda _parent, title, message: state.messages.append((title, message)),
+    )
+    monkeypatch.setattr(
+        startup_controller.StartupController,
+        "authenticate_and_prepare",
+        lambda _self: state.result,
+    )
+    return state
 
 
-def _make_builder(
-    startup_result,
-    main_window_factory,
-    tmp_path,
-    *,
-    auto_cleanup=False,
-    logging_setup=None,
-):
-    log_config = {
-        "log_dir": str(tmp_path / "logs"),
-        "debug_mode": False,
-        "enable_info": True,
-        "enable_error": True,
-        "enable_debug": False,
-        "cleanup_days": 7,
-        "auto_cleanup": auto_cleanup,
-    }
+@pytest.fixture
+def database(tmp_path):
+    manager = DatabaseManager(
+        str(tmp_path / "shop.db"), "test-password", device_secret=b"D" * 32
+    )
+    yield manager
+    manager.close()
 
-    def startup_controller_factory(logger=None):
-        return types.SimpleNamespace(authenticate_and_prepare=lambda: startup_result)
 
+def _no_window(**_kwargs):
+    raise AssertionError("No window may open.")
+
+
+def _builder(main_window_factory=_no_window, preload=lambda: None):
     return ApplicationBuilder(
-        main_window_factory=main_window_factory,
-        startup_controller_factory=startup_controller_factory,
-        log_config_getter=lambda: log_config,
-        logging_setup=logging_setup or (lambda **kwargs: StubLogger()),
-        asset_resolver=lambda *parts: Path(tmp_path / "missing.ico"),
-        icon_factory=lambda path: f"icon:{path}",
-        qt_handler=lambda *args, **kwargs: None,
-        qt_attributes=(11, 22),
+        main_window_factory=main_window_factory, startup_preloader=preload
     )
 
 
@@ -153,166 +94,94 @@ def _make_builder(
     "startup_result, expected_exit_code",
     [
         pytest.param(StartupResult(status=StartupStatus.CANCELLED), 0, id="cancelled"),
+        pytest.param(StartupResult(status=StartupStatus.WIPED), 0, id="data-wiped"),
         pytest.param(
-            StartupResult(status=StartupStatus.WIPED, silent_wipe=False),
-            0,
-            id="data-wiped",
+            StartupResult(status=StartupStatus.FAILED), 1, id="sign-in-failed"
         ),
         pytest.param(
-            StartupResult(status=StartupStatus.FAILED, db=None), 1, id="sign-in-failed"
+            StartupResult(status=StartupStatus.OK, db=None), 1, id="no-database"
         ),
     ],
 )
 def test_run_exits_without_a_window_when_sign_in_does_not_finish(
-    tmp_path, stub_qt, startup_result, expected_exit_code
+    start_up, startup_result, expected_exit_code
 ):
-    stub_app, message_box = stub_qt
-    factory_called = {"value": False}
+    start_up.result = startup_result
 
-    def main_window_factory(*, db_manager, logger):
-        factory_called["value"] = True
-        return object()
-
-    builder = _make_builder(startup_result, main_window_factory, tmp_path)
-
-    exit_code = builder.run()
-
-    assert exit_code == expected_exit_code
-    assert factory_called["value"] is False
-    assert stub_app.instance_ref.exec_calls == 0
-    assert message_box.last_call is None
+    assert _builder().run() == expected_exit_code
+    assert start_up.messages == []
 
 
 @pytest.mark.parametrize(
     ("auto_cleanup", "backup_days", "cleanups"),
-    [
-        (True, 7, [(7,)]),
-        (False, DEFAULT_BACKUP_DAYS, []),
-    ],
+    [(True, 7, [7]), (False, DEFAULT_BACKUP_DAYS, [])],
 )
 def test_log_retention_follows_the_automatic_cleanup_setting(
-    tmp_path, stub_qt, monkeypatch, auto_cleanup, backup_days, cleanups
+    start_up, monkeypatch, auto_cleanup, backup_days, cleanups
 ):
-    setups = []
     cleaned = []
-
-    def logging_setup(**kwargs):
-        setups.append(kwargs)
-        return StubLogger()
-
     monkeypatch.setattr(
-        application_module,
-        "cleanup_old_logs",
-        lambda log_dir, days: cleaned.append((days,)),
+        application_module, "cleanup_old_logs", lambda _dir, days: cleaned.append(days)
     )
-    builder = _make_builder(
-        StartupResult(status=StartupStatus.CANCELLED),
-        lambda **_kwargs: object(),
-        tmp_path,
-        auto_cleanup=auto_cleanup,
-        logging_setup=logging_setup,
-    )
+    start_up.log_config["auto_cleanup"] = auto_cleanup
 
-    builder.run()
+    _builder().run()
 
-    assert setups[0]["backup_days"] == backup_days
+    assert [setup["backup_days"] for setup in start_up.log_setups] == [backup_days]
     assert cleaned == cleanups
 
 
-def test_run_initialises_main_window_and_enters_event_loop(tmp_path, stub_qt):
-    stub_app, message_box = stub_qt
-    stub_app.exec_result = 42
-
-    class StubDbManager:
-        def __init__(self):
-            self.closed = False
-
-        def close(self):
-            self.closed = True
-
-    class StubMainWindow:
-        def __init__(self, *, db_manager, logger):
-            self.db = db_manager
-            self.logger = logger
-            self.shown = False
-
-        def show(self):
-            self.shown = True
-
-    db_manager = StubDbManager()
-    created_windows: list[StubMainWindow] = []
+def test_run_shows_the_window_runs_the_event_loop_and_closes_the_database(
+    start_up, qt_app, database
+):
+    start_up.result = StartupResult(status=StartupStatus.OK, db=database)
+    seen = []
 
     def main_window_factory(*, db_manager, logger):
-        window = StubMainWindow(db_manager=db_manager, logger=logger)
-        created_windows.append(window)
+        assert db_manager is database
+        assert logger is logging.getLogger("test.application_builder")
+        window = QMainWindow()
+
+        def finish():
+            seen.append((window.isVisible(), database.conn is not None))
+            qt_app.exit(42)
+
+        QTimer.singleShot(0, finish)
         return window
 
-    builder = _make_builder(
-        StartupResult(status=StartupStatus.OK, db=db_manager),
-        main_window_factory,
-        tmp_path,
-    )
+    assert _builder(main_window_factory).run() == 42
 
-    exit_code = builder.run()
-
-    assert exit_code == 42
-    assert len(created_windows) == 1
-    window = created_windows[0]
-    assert window.shown is True
-    assert window.db is db_manager
-    assert db_manager.closed is True
-    assert stub_app.instance_ref.exec_calls == 1
-    assert stub_app.bootstrap_calls == ["configured"]
-    assert stub_app.instance_ref.style == "Fusion"
-    assert stub_app.instance_ref.palette is not None
-    assert "QMenuBar" in stub_app.instance_ref.stylesheet
-    assert message_box.last_call is None
+    assert seen == [(True, True)]
+    assert database.conn is None
+    assert start_up.configured == 1
+    assert "QMenuBar" in qt_app.styleSheet()
+    assert not qt_app.windowIcon().isNull()
+    assert start_up.messages == []
 
 
-def test_startup_preloader_runs_once_in_background(tmp_path, stub_qt):
+def test_startup_preloader_runs_in_the_background(qtbot):
     calls = []
-    builder = _make_builder(
-        StartupResult(status=StartupStatus.CANCELLED),
-        lambda **_kwargs: object(),
-        tmp_path,
+    context = ApplicationContext()
+
+    _builder(preload=lambda: calls.append("preloaded"))._schedule_startup_preload(
+        context
     )
-    builder._startup_preloader = lambda: calls.append("preloaded")
-    logger = StubLogger()
-    context = ApplicationContext(logger=cast(Any, logger))
 
-    builder._schedule_startup_preload(context)
-    builder._schedule_startup_preload(context)
-
-    assert context.startup_preload_thread is not None
+    # It waits for the event loop, so it never delays the sign-in window.
+    assert context.startup_preload_thread is None
+    qtbot.waitUntil(lambda: calls == ["preloaded"], timeout=2000)
     context.startup_preload_thread.join(timeout=2)
-    assert calls == ["preloaded"]
 
 
-def test_run_handles_startup_error_from_main_window(tmp_path, stub_qt):
-    stub_app, message_box = stub_qt
-    stub_app.exec_result = 7
+def test_a_window_that_cannot_start_is_reported_and_closes_the_database(
+    start_up, database
+):
+    start_up.result = StartupResult(status=StartupStatus.OK, db=database)
 
-    class StubDbManager:
-        def __init__(self):
-            self.closed = False
-
-        def close(self):
-            self.closed = True
-
-    db_manager = StubDbManager()
-
-    def main_window_factory(*, db_manager, logger):
+    def main_window_factory(**_kwargs):
         raise StartupError("boom")
 
-    builder = _make_builder(
-        StartupResult(status=StartupStatus.OK, db=db_manager),
-        main_window_factory,
-        tmp_path,
-    )
+    assert _builder(main_window_factory).run() == 1
 
-    exit_code = builder.run()
-
-    assert exit_code == 1
-    assert db_manager.closed is True
-    assert stub_app.instance_ref.exec_calls == 0
-    assert message_box.last_call == (None, "Initialization Error", "boom")
+    assert database.conn is None
+    assert start_up.messages == [("Initialization Error", "boom")]

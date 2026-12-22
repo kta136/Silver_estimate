@@ -1,11 +1,10 @@
-"""Production encrypted query correctness across counts, filters and keyset bounds."""
+"""The list queries on the real encrypted database: filters, order and indexes."""
 
 import pytest
 
 from silverestimate.persistence import schema
 from silverestimate.persistence.database_manager import DatabaseManager
-from silverestimate.persistence.estimates_repository import fetch_estimate_history_page
-from silverestimate.persistence.items_repository import fetch_item_catalog_page
+from silverestimate.persistence.estimates_repository import fetch_estimate_history
 from silverestimate.persistence.silver_bar_query_repository import (
     SilverBarsSnapshotRepository,
     build_history_bars_query,
@@ -13,9 +12,9 @@ from silverestimate.persistence.silver_bar_query_repository import (
 
 
 @pytest.fixture
-def paging_db(tmp_path):
+def list_db(tmp_path):
     db = DatabaseManager(
-        str(tmp_path / "paging.db"), "test-pass", device_secret=b"Q" * 32
+        str(tmp_path / "lists.db"), "test-pass", device_secret=b"Q" * 32
     )
     with db.conn:
         db.conn.executemany(
@@ -75,8 +74,8 @@ def paging_db(tmp_path):
         {"voucher_term": "needle", "weight_text": "11", "status_text": "Issued"},
     ],
 )
-def test_history_pages_match_independent_filter_and_date_order(paging_db, filters):
-    db = paging_db
+def test_bar_history_matches_independent_filter_and_date_order(list_db, filters):
+    db = list_db
     repo = SilverBarsSnapshotRepository(db.open_read_connection)
     expected = []
     for row in db.conn.execute(
@@ -98,87 +97,22 @@ def test_history_pages_match_independent_filter_and_date_order(paging_db, filter
     expected.sort(
         key=lambda row: (row["date_added"] or "", row["bar_id"]), reverse=True
     )
-    found, cursor = [], None
-    for _ in range(30):
-        page = repo.search_history_bars_page(**filters, cursor=cursor, limit=2)
-        assert page.total == len(expected)
-        found.extend(row["bar_id"] for row in page.items)
-        if not page.has_more:
-            break
-        cursor = page.next_cursor
-    else:
-        pytest.fail("Cursor failed to terminate")
+    found = [row["bar_id"] for row in repo.search_history_bars(**filters)]
     assert found == [row["bar_id"] for row in expected]
-    assert len(found) == len(set(found))
 
 
-def test_mixed_voucher_pages_preserve_numeric_null_and_tie_order(paging_db):
-    expected = [
-        row[0]
-        for row in paging_db.conn.execute(
-            "SELECT voucher_no FROM estimates ORDER BY COALESCE(voucher_no_int,-1) DESC,voucher_no DESC"
-        )
+def test_estimate_history_lists_the_highest_number_first_and_other_vouchers_last(
+    list_db,
+):
+    history = fetch_estimate_history(list_db.conn.cursor())
+    assert [row["voucher_no"] for row in history] == [
+        *("10", "2", "02", "1"),
+        *("Z", "A", str(2**63)),
     ]
-    found, cursor = [], None
-    for _ in range(10):
-        page = fetch_estimate_history_page(
-            paging_db.conn.cursor(), page_cursor=cursor, limit=2
-        )
-        found.extend(row["voucher_no"] for row in page.items)
-        if not page.has_more:
-            break
-        cursor = page.next_cursor
-    assert found == expected
 
 
-def test_append_can_skip_counts_without_reusing_stale_totals(paging_db):
-    traces = []
-
-    def connect(cancel_event=None):
-        conn = paging_db.open_read_connection(cancel_event)
-        conn.set_trace_callback(traces.append)
-        return conn
-
-    repo = SilverBarsSnapshotRepository(connect)
-    first = repo.search_history_bars_page(limit=2)
-    traces.clear()
-    page = repo.search_history_bars_page(
-        cursor=first.next_cursor, limit=2, include_total=False
-    )
-    assert page.total is None
-    assert len(page.items) == 2
-    assert not any("COUNT(" in sql.upper() for sql in traces)
-    paging_db.conn.set_trace_callback(traces.append)
-    traces.clear()
-    assert (
-        fetch_estimate_history_page(paging_db.conn.cursor(), include_total=False).total
-        is None
-    )
-    assert (
-        fetch_item_catalog_page(paging_db.conn.cursor(), "", include_total=False).total
-        is None
-    )
-    assert not any("COUNT(" in sql.upper() for sql in traces)
-
-
-def test_unfiltered_and_status_counts_do_not_join_display_tables(paging_db):
-    traces = []
-
-    def connect(cancel_event=None):
-        conn = paging_db.open_read_connection(cancel_event)
-        conn.set_trace_callback(traces.append)
-        return conn
-
-    repo = SilverBarsSnapshotRepository(connect)
-    for status in ("All Statuses", "In Stock"):
-        traces.clear()
-        repo.search_history_bars_page(status_text=status)
-        counts = [sql for sql in traces if "COUNT(*)" in sql.upper()]
-        assert len(counts) == 1 and "JOIN" not in counts[0].upper()
-
-
-def test_repeated_indexes_are_dropped_and_their_lookups_stay_indexed(paging_db):
-    db = paging_db
+def test_repeated_indexes_are_dropped_and_their_lookups_stay_indexed(list_db):
+    db = list_db
     for name in schema.REPEATED_INDEXES:
         db.conn.execute(f"CREATE INDEX {name} ON items(name)")
     db.conn.commit()
@@ -201,8 +135,8 @@ def test_repeated_indexes_are_dropped_and_their_lookups_stay_indexed(paging_db):
         assert step[3].startswith("SEARCH"), query
 
 
-def test_missing_order_indexes_are_recreated_without_changing_records(paging_db):
-    db = paging_db
+def test_missing_order_indexes_are_recreated_without_changing_records(list_db):
+    db = list_db
     names = [
         "idx_estimates_history_order",
         "idx_sbars_history_order",

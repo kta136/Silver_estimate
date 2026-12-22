@@ -9,7 +9,6 @@ from PySide6.QtGui import QFont
 
 from silverestimate.infrastructure.settings import (
     SettingsKey,
-    as_settings_store,
     get_app_settings,
 )
 
@@ -33,7 +32,7 @@ class FontSettings:
 
 class SettingsService:
     def __init__(self) -> None:
-        self._settings = as_settings_store(get_app_settings())
+        self._settings = get_app_settings()
 
     # --- Fonts ---------------------------------------------------------
     def load_print_font(self, default_font: QFont) -> QFont:

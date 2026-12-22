@@ -6,7 +6,7 @@ import pytest
 
 from silverestimate.ui.silver_bar_history import (
     _BarsHistoryRequest,
-    _load_bars_history_page,
+    _load_bars,
 )
 
 
@@ -92,14 +92,11 @@ def test_history_worker_filters_rows_from_snapshot_repository(qt_app, tmp_path):
         "Worker B",
         "11.0",
         "Issued",
-        None,
-        False,
     )
-    returned_request, page = _load_bars_history_page(request, threading.Event())
+    [bar] = _load_bars(request, threading.Event())
 
-    assert returned_request is request
-    assert [row["estimate_voucher_no"] for row in page.items] == ["W002"]
-    assert page.items[0]["list_identifier"] == "LIST-010"
+    assert bar["estimate_voucher_no"] == "W002"
+    assert bar["list_identifier"] == "LIST-010"
 
 
 def test_history_worker_emits_error_for_missing_snapshot_db(qt_app):
@@ -108,6 +105,6 @@ def test_history_worker_emits_error_for_missing_snapshot_db(qt_app):
     def unavailable(_cancel_event=None):
         raise RuntimeError("Encrypted database connection is unavailable")
 
-    request = _BarsHistoryRequest(unavailable, "", "", "All Statuses", None, False)
+    request = _BarsHistoryRequest(unavailable, "", "", "All Statuses")
     with pytest.raises(RuntimeError, match="Encrypted database connection"):
-        _load_bars_history_page(request, threading.Event())
+        _load_bars(request, threading.Event())

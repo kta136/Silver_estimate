@@ -3,7 +3,7 @@
 from silverestimate.ui.estimate_entry_totals_controller import (
     EstimateEntryTotalsController,
 )
-from silverestimate.ui.estimate_print_document import EstimatePrintDocument
+from silverestimate.ui.print_report import estimate_report
 from tests.integration.test_estimate_snapshots import snapshot_db
 
 
@@ -24,7 +24,7 @@ def test_open_preview_and_note_save_preserve_historical_lines(
     snapshot_db, make_estimate_widget
 ):
     db = snapshot_db
-    assert db.delete_item("REG001")
+    db.delete_item("REG001")
     before = db.get_estimate_by_voucher("1")
     widget = make_estimate_widget(db)
     assert widget.workflow_controller.apply_loaded_estimate(
@@ -42,8 +42,10 @@ def test_open_preview_and_note_save_preserve_historical_lines(
     widget.note_edit.setText("Only the note changed")
     assert widget.workflow_controller.save_estimate(continue_editing=True)
     after = db.get_estimate_by_voucher("1")
-    original_item = EstimatePrintDocument.from_mapping(before).items[0]
-    assert EstimatePrintDocument.from_mapping(after).items[0] == original_item
+    printed_before, printed_after = (
+        estimate_report(data, show_tunch=True) for data in (before, after)
+    )
+    assert printed_after.sections == printed_before.sections
 
 
 def test_continuing_after_save_freezes_draft_preview_metadata(
@@ -67,6 +69,6 @@ def test_continuing_after_save_freezes_draft_preview_metadata(
         ]
     )
     assert widget.workflow_controller.save_estimate(continue_editing=True)
-    assert db.update_item("REG001", "Changed", 50, "PC", 1, tunch="Changed")
+    db.update_item("REG001", "Changed", 50, "PC", 1, tunch="Changed")
     preview = widget.workflow_controller._build_current_estimate_preview_data("2")
     assert preview["items"][0]["tunch"] == "91 + loss"

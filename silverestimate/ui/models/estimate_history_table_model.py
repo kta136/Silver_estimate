@@ -13,13 +13,14 @@ from PySide6.QtCore import (
 )
 
 from silverestimate.domain.numeric_policy import WEIGHT_PLACES
+from silverestimate.domain.voucher_deletion import numeric_voucher_key
 from silverestimate.ui.display_formatting import (
     format_display_date,
     format_rate,
     format_rupees,
 )
 from silverestimate.ui.estimate_table_formatting import format_indian_number
-from silverestimate.ui.models.table_sorting import insert_model_rows, sort_model_rows
+from silverestimate.ui.models.table_sorting import sort_model_rows
 
 
 @dataclass(frozen=True)
@@ -140,18 +141,6 @@ class EstimateHistoryTableModel(QAbstractTableModel):
             self._sort_rows()
         self.endResetModel()
 
-    def append_rows(self, rows: list[EstimateHistoryRow]) -> None:
-        column = self._sort_column
-        insert_model_rows(
-            self,
-            self._rows,
-            list(rows or []),
-            key=(lambda row: self._sort_key_for_row(row, column))
-            if column is not None
-            else None,
-            reverse=self._sort_order == Qt.SortOrder.DescendingOrder,
-        )
-
     def row_payload(self, row: int) -> EstimateHistoryRow | None:
         if 0 <= row < len(self._rows):
             return self._rows[row]
@@ -215,10 +204,13 @@ class EstimateHistoryTableModel(QAbstractTableModel):
     ) -> tuple[Any, ...]:
         value = self._sort_value(row, column)
         if column == 0:
+            # Vouchers that are not a number come last in either direction.
+            descending = self._sort_order == Qt.SortOrder.DescendingOrder
             try:
-                return (0, int(row.voucher_no), row.voucher_no)
+                number = numeric_voucher_key(row.voucher_no)
+                return (descending, number, row.voucher_no)
             except ValueError:
-                return (1, value, row.voucher_no)
+                return (not descending, value, row.voucher_no)
         return (value is None, value)
 
 

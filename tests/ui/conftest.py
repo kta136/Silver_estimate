@@ -9,21 +9,11 @@ from silverestimate.ui.estimate_entry import EstimateEntryWidget
 @pytest.fixture
 def fake_db():
     class Database:
-        item_cache_controller = None
         generate_calls = 0
 
         def generate_voucher_no(self):
             self.generate_calls += 1
             return "TEST123"
-
-        def drop_tables(self):
-            return True
-
-        def setup_database(self):
-            return True
-
-        def delete_all_estimates(self):
-            return True
 
         def get_item_by_code(self, code):
             return {"wage_type": "WT", "wage_rate": 10}
@@ -36,10 +26,6 @@ class _EstimateSource:
 
     def __init__(self, db):
         self.db = db
-
-    @property
-    def last_error(self):
-        return getattr(self.db, "last_error", None)
 
     def generate_voucher_no(self):
         return self.db.generate_voucher_no()
@@ -83,11 +69,12 @@ class _EstimateSource:
                 dict(totals or {}),
                 **identity,
             )
-        return EstimateSaveResult(True)
+        return EstimateSaveResult()
 
     def delete_single_estimate(self, voucher_no):
         deleter = getattr(self.db, "delete_single_estimate", None)
-        return bool(deleter(voucher_no)) if callable(deleter) else True
+        if callable(deleter):
+            deleter(voucher_no)
 
 
 @pytest.fixture

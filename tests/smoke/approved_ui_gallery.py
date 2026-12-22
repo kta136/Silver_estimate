@@ -4,10 +4,10 @@ import json
 import os
 from dataclasses import replace
 
+import pypdfium2
 import pytest
-from PySide6.QtCore import QDate, QSize, Qt, QTimer
-from PySide6.QtGui import QFont, QPageLayout, QPainter, QPixmap
-from PySide6.QtPdf import QPdfDocument
+from PySide6.QtCore import QDate, QTimer
+from PySide6.QtGui import QFont, QImage, QPageLayout
 from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
@@ -15,10 +15,10 @@ from silverestimate.domain.estimate_models import EstimateLineCategory
 from silverestimate.persistence.draft_repository import DraftRecord
 from silverestimate.ui import message_dialogs
 from silverestimate.ui.estimate_draft_recovery import choose_recovery
-from silverestimate.ui.estimate_print_document import EstimatePrintDocument
-from silverestimate.ui.estimate_print_renderer import EstimatePrintRenderer
 from silverestimate.ui.login_dialog import LoginDialog
 from silverestimate.ui.print_manager import PrintManager
+from silverestimate.ui.print_painter import paint_report
+from silverestimate.ui.print_report import estimate_report
 from tests.factories import multi_section_print_estimate
 
 
@@ -232,35 +232,27 @@ def capture_approved_gallery(
         printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
         printer.setPageOrientation(QPageLayout.Orientation.Landscape)
         printer.setOutputFileName(str(output / (name + ".pdf")))
-        document = EstimatePrintDocument.from_mapping(sample)
-        EstimatePrintRenderer().paint(
-            printer, document, print_font=QFont("Segoe UI", 8)
-        )
+        paint_report(printer, estimate_report(sample), QFont("Segoe UI", 8))
         del printer
-        pdf = QPdfDocument()
-        pdf.load(str(output / (name + ".pdf")))
-        assert pdf.pageCount() == 1
-        size = (
-            pdf.pagePointSize(0)
-            .toSize()
-            .scaled(QSize(1700, 1700), Qt.AspectRatioMode.KeepAspectRatio)
-        )
-        rendered = pdf.render(0, size)
-        sheet = QPixmap(size)
-        sheet.fill(Qt.GlobalColor.white)
-        painter = QPainter(sheet)
-        painter.drawImage(0, 0, rendered)
-        painter.end()
-        sheet.save(str(output / (name + ".png")))
-        pdf.close()
-        del pdf
+        with pypdfium2.PdfDocument(output / (name + ".pdf")) as pdf:
+            assert len(pdf) == 1
+            page = pdf[0]
+            sheet = page.render(scale=1700 / max(page.get_size()), prefer_bgrx=True)
+            QImage(
+                bytes(sheet.buffer),
+                sheet.width,
+                sheet.height,
+                sheet.stride,
+                QImage.Format.Format_RGB32,
+            ).save(str(output / (name + ".png")))
         manifest.append(dict(screen=name, rate=rate))
-    manager = PrintManager(window.db, print_font=QFont("Segoe UI", 8))
-    payload = manager.build_estimate_preview_payload("100", estimate_data=sample)
+    manager = PrintManager()
+    manager.print_font = QFont("Segoe UI", 8)
+    payload = manager.estimate_payload(sample)
     capture_modal(
         "print-preview-controls",
         payload.title,
-        lambda: manager.show_preview(payload, parent_widget=window),
+        lambda: manager.show_preview(payload, window),
     )
     (output / "manifest.json").write_text(
         json.dumps(manifest, indent=2), encoding="utf-8"

@@ -14,11 +14,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .settings_print_controller import (
-    PrintSettingsState,
-    PrintSettingsWidgets,
-    SettingsPrintController,
+from silverestimate.infrastructure.settings import ApplicationSettings
+
+from .print_page_settings import (
+    ORIENTATIONS,
+    PAGE_SIZES,
+    PrintPageSettings,
+    available_printer_names,
+    load_print_page_settings,
+    save_print_page_changes,
 )
+from .settings_print_preview import SettingsPrintPreview
 from .themed_controls import ThemedComboBox, ThemedDoubleSpinBox, ThemedSpinBox
 
 
@@ -53,43 +59,70 @@ class ZoomPercentSpinBox(ThemedDoubleSpinBox):
 
 
 class PrintSettingsPage(QWidget):
-    """Own printing controls and expose typed page operations."""
+    """The printer, paper, margins and preview zoom, with a sample page."""
 
     changed = Signal()
 
     def __init__(
-        self,
-        controller: SettingsPrintController,
-        parent: QWidget | None = None,
+        self, settings: ApplicationSettings, parent: QWidget | None = None
     ) -> None:
         super().__init__(parent)
-        self._controller = controller
+        self._settings = settings
         self._build_ui()
+        self._show(load_print_page_settings(settings))
+        # What the boxes show may be rounded; only a change made here is saved.
+        self._shown = self.state()
 
-    def state(self) -> PrintSettingsState:
-        return self._controller.state_from_ui(self.widgets())
+    def state(self) -> PrintPageSettings:
+        # Only a paper that is not one of the usual sizes carries its own.
+        width, height = self.page_size_combo.currentData() or (0.0, 0.0)
+        return PrintPageSettings(
+            margins=(
+                self.margin_left_spin.value(),
+                self.margin_top_spin.value(),
+                self.margin_right_spin.value(),
+                self.margin_bottom_spin.value(),
+            ),
+            default_printer=self.printer_combo.currentData(),
+            page_size=self.page_size_combo.currentText(),
+            page_width_mm=width,
+            page_height_mm=height,
+            orientation=self.orientation_combo.currentText(),
+            preview_zoom=self.preview_zoom_spin.value(),
+        )
 
-    def validate(self) -> None:
-        self._controller.validate_state(self.state())
-
-    def apply(self) -> PrintSettingsState:
-        return self._controller.save_from_ui(self.widgets())
+    def apply(self) -> PrintPageSettings:
+        """Save what was changed on this page since it opened or last saved."""
+        state = self.state()
+        save_print_page_changes(self._settings, self._shown, state)
+        self._shown = state
+        return state
 
     def restore_defaults(self) -> None:
-        self._controller.apply_defaults_to_ui(self.widgets())
+        self._show(PrintPageSettings())
         self.changed.emit()
 
-    def widgets(self) -> PrintSettingsWidgets:
-        return PrintSettingsWidgets(
-            margin_left_spin=self.margin_left_spin,
-            margin_top_spin=self.margin_top_spin,
-            margin_right_spin=self.margin_right_spin,
-            margin_bottom_spin=self.margin_bottom_spin,
-            preview_zoom_spin=self.preview_zoom_spin,
-            printer_combo=self.printer_combo,
-            page_size_combo=self.page_size_combo,
-            orientation_combo=self.orientation_combo,
-        )
+    def _show(self, state: PrintPageSettings) -> None:
+        left, top, right, bottom = state.margins
+        self.margin_left_spin.setValue(left)
+        self.margin_top_spin.setValue(top)
+        self.margin_right_spin.setValue(right)
+        self.margin_bottom_spin.setValue(bottom)
+        self.preview_zoom_spin.setValue(state.preview_zoom)
+        printer = self.printer_combo.findData(state.default_printer)
+        if printer < 0:
+            # Keep a disconnected printer selected, so saving does not lose it.
+            self.printer_combo.addItem(
+                f"{state.default_printer} (not available)", state.default_printer
+            )
+            printer = self.printer_combo.count() - 1
+        self.printer_combo.setCurrentIndex(printer)
+        if self.page_size_combo.findText(state.page_size) < 0:
+            self.page_size_combo.addItem(
+                state.page_size, (state.page_width_mm, state.page_height_mm)
+            )
+        self.page_size_combo.setCurrentText(state.page_size)
+        self.orientation_combo.setCurrentText(state.orientation)
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -112,10 +145,6 @@ class PrintSettingsPage(QWidget):
 
         self._add_print_target_controls(form)
         self._add_margin_controls(form)
-        self._controller.load_to_ui(self.widgets())
-
-        from .settings_print_preview import SettingsPrintPreview
-
         self.controls = QWidget()
         self.controls.setMaximumWidth(460)
         self.controls_layout = QVBoxLayout(self.controls)
@@ -235,7 +264,9 @@ class PrintSettingsPage(QWidget):
         self.printer_combo = ThemedComboBox()
         self.printer_combo.setToolTip("Default printer for printing and quick print")
         self._polish_field(self.printer_combo, width=320)
-        self._controller.refresh_printer_list(self.printer_combo)
+        self.printer_combo.addItem("System default", "")
+        for name in sorted(available_printer_names(), key=str.lower):
+            self.printer_combo.addItem(name, name)
         self.printer_combo.currentIndexChanged.connect(self._emit_changed)
         # A long printer name is cut by the field; hovering shows all of it.
         self.printer_combo.currentTextChanged.connect(self.printer_combo.setToolTip)
@@ -243,14 +274,14 @@ class PrintSettingsPage(QWidget):
         form.addRow("Default printer:", self.printer_combo)
 
         self.page_size_combo = ThemedComboBox()
-        self.page_size_combo.addItems(["A4", "A5", "Letter", "Legal"])
+        self.page_size_combo.addItems(list(PAGE_SIZES))
         self.page_size_combo.setToolTip("Default page size for printing")
         self._polish_field(self.page_size_combo, width=240)
         self.page_size_combo.currentIndexChanged.connect(self._emit_changed)
         form.addRow("Page size:", self.page_size_combo)
 
         self.orientation_combo = ThemedComboBox()
-        self.orientation_combo.addItems(["Portrait", "Landscape"])
+        self.orientation_combo.addItems(list(ORIENTATIONS))
         self.orientation_combo.setToolTip("Default page orientation for printing")
         self._polish_field(self.orientation_combo, width=240)
         self.orientation_combo.currentIndexChanged.connect(self._emit_changed)

@@ -10,8 +10,11 @@ from shiboken6 import isValid
 from silverestimate.persistence.silver_bar_query_repository import (
     SilverBarsSnapshotRepository,
 )
-from silverestimate.ui.print_manager import PrintManager
-from silverestimate.ui.print_preview_output import PrintOutputOutcome, PrintOutputStatus
+from silverestimate.ui.print_manager import (
+    PrintManager,
+    PrintOutputOutcome,
+    PrintOutputStatus,
+)
 from silverestimate.ui.silver_bar_history import SilverBarHistoryDialog
 from silverestimate.ui.silver_bar_management import SilverBarWidget
 from tests.silver_bar_workspace_support import bar_list_count, seed_workspace_db
@@ -138,7 +141,7 @@ def test_ctrl_p_and_f1_reach_the_open_screen_despite_the_menu_shortcuts(
     window, db = screens
     window.show_silver_bars()
     screen = window.silver_bar_widget
-    screen.apply_snapshot(db.add_bars_to_list([1, 6]).unwrap())
+    screen.apply_snapshot(db.add_bars_to_list([1, 6]))
     list_id = screen.current_list_id
     qtbot.waitUntil(screen.weight_search_edit.hasFocus)
     help_calls = []
@@ -178,7 +181,7 @@ def test_a_list_chosen_in_silver_bar_history_opens_in_the_screen(
     screens, qtbot, monkeypatch
 ):
     window, db = screens
-    active = db.add_bars_to_list([2, 3]).unwrap()
+    active = db.add_bars_to_list([2, 3])
 
     def choose(dialog):
         dialog.selected_list_id = active.list_id

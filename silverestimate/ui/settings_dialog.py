@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 import logging  # Ensure logging is available for getLogger calls
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -20,7 +20,6 @@ from PySide6.QtWidgets import (
 )
 
 from silverestimate.infrastructure.settings import SettingsKey, get_app_settings
-from silverestimate.services.settings_service import FontSettings
 
 from .icons import get_icon
 from .settings_appearance_page import (
@@ -38,7 +37,6 @@ from .settings_logging_page import (
     LoggingSettingsPage,
     SettingsLoggingController,
 )
-from .settings_print_controller import SettingsPrintController
 from .settings_print_page import PrintSettingsPage
 from .settings_security_page import (
     SecuritySettingsPage,
@@ -77,9 +75,6 @@ def _coerce_int_setting(value: object, default: int) -> int:
 
 class SettingsDialog(QDialog):
     """Centralized dialog for application settings."""
-
-    # Signal to indicate settings that require application restart or redraw
-    settings_applied = Signal()
 
     def __init__(self, main_window_ref, parent=None):
         super().__init__(parent)
@@ -229,14 +224,13 @@ class SettingsDialog(QDialog):
 
         # Load current settings
         self.settings = get_app_settings()
-        self._print_settings_controller = SettingsPrintController(self.settings)
         self._appearance_settings_controller = SettingsAppearanceController(
             self.settings,
             self._appearance_settings_actions(),
         )
         self._logging_settings_controller = SettingsLoggingController(self.settings)
         self._data_settings_controller = SettingsDataController(
-            database_provider=lambda: getattr(self.main_window, "db", None),
+            database_provider=lambda: self.main_window.db,
             actions=DataManagementActions(
                 delete_all_estimates=self.main_window.delete_all_estimates,
                 delete_vouchers_by_range=self.main_window.delete_vouchers_by_range,
@@ -247,7 +241,7 @@ class SettingsDialog(QDialog):
             ),
         )
         self._security_settings_controller = SettingsSecurityController(
-            lambda: getattr(self.main_window, "db", None)
+            lambda: self.main_window.db
         )
 
         # Sidebar + pages (cleaner than rotated west tabs)
@@ -528,10 +522,7 @@ class SettingsDialog(QDialog):
 
     def _create_print_tab(self):
         """Create the independently owned printing page."""
-        self.print_page = PrintSettingsPage(
-            self._print_settings_controller,
-            self,
-        )
+        self.print_page = PrintSettingsPage(self.settings, self)
         self.print_page.changed.connect(self._mark_dirty)
         return self.print_page
 
@@ -563,47 +554,12 @@ class SettingsDialog(QDialog):
     # --- Helper Methods ---
 
     def _appearance_settings_actions(self) -> AppearanceSettingsActions:
+        layout = self.main_window.estimate_widget.layout_controller
         return AppearanceSettingsActions(
-            apply_print_font=self._apply_print_font,
-            apply_table_font_size=lambda value: self._apply_estimate_layout_value(
-                "apply_table_font_size",
-                value,
-                "table font size",
-            ),
-            apply_breakdown_font_size=lambda value: self._apply_estimate_layout_value(
-                "apply_breakdown_font_size",
-                value,
-                "breakdown font size",
-            ),
-            apply_final_calc_font_size=lambda value: self._apply_estimate_layout_value(
-                "apply_final_calc_font_size",
-                value,
-                "final calculation font size",
-            ),
+            apply_table_font_size=layout.apply_table_font_size,
+            apply_breakdown_font_size=layout.apply_breakdown_font_size,
+            apply_final_calc_font_size=layout.apply_final_calc_font_size,
         )
-
-    def _apply_print_font(self, font: FontSettings) -> None:
-        self.main_window.print_font = font.to_qfont()
-
-    def _apply_estimate_layout_value(
-        self,
-        method_name: str,
-        value: int,
-        label: str,
-    ) -> object:
-        widget = getattr(self.main_window, "estimate_widget", None)
-        if widget is None:
-            return None
-        controller = widget.layout_controller
-        method = getattr(controller, method_name, None)
-        if not callable(method):
-            raise RuntimeError(
-                f"Estimate layout does not support '{method_name}' for {label}."
-            )
-        result = method(value)
-        if result is False:
-            raise RuntimeError(f"Estimate view rejected {label} value {value}.")
-        return result
 
     def _resize_to_available_screen(self) -> None:
         """Open at a size that suits the pages and always fits the screen."""
@@ -622,21 +578,12 @@ class SettingsDialog(QDialog):
 
         try:
             self.appearance_page.validate()
-            self.print_page.validate()
             self.logging_page.validate()
 
             appearance_state = self.appearance_page.apply()
             logger.debug("Applied appearance settings: %s", appearance_state)
 
-            print_state = self.print_page.apply()
-            logger.debug(
-                "Saved print settings: margins=%s zoom=%s printer=%s page_size=%s orientation=%s",
-                self._print_settings_controller.serialize_margins(print_state.margins),
-                print_state.preview_zoom,
-                print_state.default_printer,
-                print_state.page_size,
-                print_state.orientation,
-            )
+            logger.debug("Applied print settings: %s", self.print_page.apply())
 
             # Live Rates settings
             self._live_rates_page.save()
@@ -645,7 +592,6 @@ class SettingsDialog(QDialog):
             logging_state = self.logging_page.apply()
             logger.info("Applied logging settings: %s", logging_state)
             self.settings.sync()
-            self.settings_applied.emit()
             logger.info("Settings applied and saved.")
 
             self.buttonBox.button(QDialogButtonBox.StandardButton.Apply).setEnabled(

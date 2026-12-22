@@ -1,5 +1,55 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- When the database cannot be read or written, the app now says so, with the
+  reason. Before, some screens showed the same thing as for "nothing found":
+  the item picker, deleting or printing from Estimate History, and looking up an
+  item code. If the next estimate number cannot be read, the number box stays
+  empty with a message instead of showing a made-up "ERR" number.
+- If an item code cannot be looked up, the line goes back to what it was, so a
+  new code never stands beside the details of another item.
+- Estimate History, Silver Bar History, the item catalog and the Silver Bars
+  screen show every matching record at once. "Load More" is gone, a click on a
+  heading sorts all records instead of only the loaded ones, and the counts are
+  exact.
+- Estimate History opens on the highest voucher number. Vouchers that are not a
+  plain number come after the numbered ones, whichever way the list is sorted.
+- If the saved estimate cannot be checked when an unfinished estimate is
+  recovered, the recovery copy is kept. Before, it could open as a new estimate.
+- The print preview opens directly, without the short "Preparing print preview"
+  window before it.
+
+### Fixed
+
+- Ctrl and the mouse wheel zoom the page in the print preview, as intended.
+  Before, the wheel only scrolled it.
+- Cancelling a print at the printer no longer shows an empty "Print Failed"
+  message.
+
+### Removed
+
+- Clean-up with no change to the screens or printed pages: the item lookup
+  cache, which saved no measurable time; unused settings, log-folder and
+  screen-scaling code; and start-up, settings and backup code that only existed
+  for the tests. A backup or data command must now say that it succeeded to be
+  reported as done.
+- More than half of the printing code. Estimates and silver-bar lists now share
+  one painter for preview, PDF and paper. The printed pages are the same.
+- Tests that only searched the source text. The build script's checks are now
+  tested by running them.
+
+### Dependencies and tooling
+
+- Depend on `PySide6-Essentials` only. The add-on modules were never used; the
+  executable keeps the same Qt files. The tests read printed PDFs with
+  `pypdfium2`.
+- An existing `.venv` needs one repair, because removing the add-ons also deletes
+  files the two packages share:
+  `uv sync --extra dev --reinstall-package pyside6-essentials`.
+
 ## [4.11] - 2026-12-22
 
 ### Changed

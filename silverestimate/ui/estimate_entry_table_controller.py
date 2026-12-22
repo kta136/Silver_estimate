@@ -15,6 +15,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QAbstractItemView, QApplication
 from shiboken6 import isValid
 
+from silverestimate.persistence.errors import StorageError
+
 from .adapters import EstimateTableAdapter
 from .estimate_entry_logic.column_specs import (
     is_auto_edit_column,
@@ -38,6 +40,8 @@ class EstimateEntryTableController:
         # user was asked about it by the key press now being handled.
         self._unmatched_code: tuple[int, str] | None = None
         self._just_asked = False
+        # Why the code just typed could not be looked up, until that is dealt with.
+        self._lookup_failure: str | None = None
 
     def _get_table_adapter(self) -> EstimateTableAdapter:
         if (
@@ -110,7 +114,14 @@ class EstimateEntryTableController:
             return
         try:
             if column == COL_CODE:
-                self._look_up_item(row)
+                try:
+                    self._look_up_item(row)
+                except StorageError as exc:
+                    # Never leave a code beside the details of another item.
+                    self.host.item_table.get_model().undo_edit()
+                    self._lookup_failure = str(exc)
+                    self.host._notify(str(exc), 5000, level="error")
+                    return
             else:
                 self.host.totals_controller.calculate_totals()
         except Exception as exc:
@@ -120,7 +131,13 @@ class EstimateEntryTableController:
             )
         self.host._mark_unsaved()
 
+    def take_lookup_failure(self) -> str | None:
+        """Return, once, why the code just typed was not taken."""
+        failure, self._lookup_failure = self._lookup_failure, None
+        return failure
+
     def _look_up_item(self, row: int) -> None:
+        self._lookup_failure = None
         self._unmatched_code = None
         code = self._code_text(row)
         if not code:
@@ -149,6 +166,7 @@ class EstimateEntryTableController:
         self, row: int, column: int, _previous_row: int, _previous_column: int
     ) -> None:
         """Open the cell the keyboard moved to; a click opens its own on release."""
+        self._lookup_failure = None
         if QApplication.mouseButtons() != Qt.MouseButton.NoButton:
             return
         if is_auto_edit_column(column):
@@ -193,8 +211,16 @@ class EstimateEntryTableController:
         row, column = current.row(), current.column()
         if column == COL_CODE:
             asked, self._just_asked = self._just_asked, False
-            if self._unmatched_code == (row, self._code_text(row)) and not asked:
-                self._look_up_item(row)
+            if self.take_lookup_failure() is not None:
+                self.open_cell(row, COL_CODE)
+                return
+            unmatched = self._unmatched_code
+            if unmatched == (row, self._code_text(row)) and not asked:
+                try:
+                    self._look_up_item(row)
+                except StorageError as exc:
+                    self._unmatched_code = unmatched
+                    self.host._notify(str(exc), 5000, level="error")
                 self._just_asked = False
             if self._unmatched_code == (row, self._code_text(row)):
                 self.open_cell(row, COL_CODE)

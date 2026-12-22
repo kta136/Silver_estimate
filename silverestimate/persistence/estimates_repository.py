@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional
 
 from silverestimate.domain.estimate_save import EstimateSaveResult
@@ -11,13 +12,20 @@ from silverestimate.domain.estimate_validation import (
     SQLITE_MAX_INTEGER,
     validate_estimate,
 )
-from silverestimate.domain.pagination import EstimateHistoryCursor, Page
 from silverestimate.domain.voucher_deletion import (
     VoucherDeletionPreview,
     VoucherDeletionRange,
     VoucherDeletionResult,
 )
 from silverestimate.persistence.database_driver import dbapi as sqlite3
+from silverestimate.persistence.errors import (
+    RefusedError,
+    StorageError,
+    open_connection,
+    read_transaction,
+    storage_errors,
+    write_transaction,
+)
 from silverestimate.persistence.silver_bar_synchronization_repository import (
     BarReconciliationPlan,
     SilverBarSynchronizationRepository,
@@ -31,18 +39,14 @@ if TYPE_CHECKING:
     from silverestimate.persistence.database_manager import DatabaseManager
 
 
-def fetch_estimate_history_page(
+def fetch_estimate_history(
     cursor: sqlite3.Cursor,
     *,
     date_from: str | None = None,
     date_to: str | None = None,
     voucher_search: str | None = None,
-    page_cursor: EstimateHistoryCursor | None = None,
-    include_total: bool = True,
-    limit: int = 500,
-) -> Page[dict[str, Any], EstimateHistoryCursor]:
-    """Return a keyset page using persisted estimate-header summaries."""
-    page_size = max(1, min(int(limit), 2000))
+) -> list[dict[str, Any]]:
+    """Return the stored header of every estimate that matches, newest number first."""
     conditions = ["1=1"]
     params: list[Any] = []
     if date_from:
@@ -55,35 +59,10 @@ def fetch_estimate_history_page(
     if normalized_search:
         conditions.append("voucher_no LIKE ? COLLATE NOCASE")
         params.append(f"%{normalized_search}%")
-
-    where_sql = " AND ".join(conditions)
-    total = None
-    if include_total:
-        cursor.execute(f"SELECT COUNT(*) FROM estimates WHERE {where_sql}", params)  # noqa: S608
-        count_row = cursor.fetchone()
-        total = int(count_row[0]) if count_row else 0
-
-    keyset_sql = ""
-    query_params = list(params)
-    if page_cursor is not None:
-        numeric_cursor = (
-            int(page_cursor.voucher_no_int)
-            if page_cursor.voucher_no_int is not None
-            else -1
-        )
-        keyset_sql = (
-            " AND COALESCE(voucher_no_int, -1) <= ? AND (COALESCE(voucher_no_int, -1) < ? OR "
-            "(COALESCE(voucher_no_int, -1) = ? AND voucher_no < ?))"
-        )
-        query_params.extend(
-            (numeric_cursor, numeric_cursor, numeric_cursor, page_cursor.voucher_no)
-        )
-    query_params.append(page_size + 1)
     cursor.execute(
         f"""
         SELECT
             voucher_no,
-            voucher_no_int,
             date,
             note,
             silver_rate,
@@ -94,24 +73,12 @@ def fetch_estimate_history_page(
             last_balance_silver,
             last_balance_amount
         FROM estimates
-        WHERE {where_sql}{keyset_sql}
+        WHERE {" AND ".join(conditions)}
         ORDER BY COALESCE(voucher_no_int, -1) DESC, voucher_no DESC
-        LIMIT ?
         """,  # noqa: S608
-        query_params,
+        params,
     )
-    fetched = [dict(row) for row in cursor.fetchall()]
-    has_more = len(fetched) > page_size
-    rows = fetched[:page_size]
-    next_cursor = None
-    if has_more and rows:
-        last = rows[-1]
-        raw_numeric = last.get("voucher_no_int")
-        next_cursor = EstimateHistoryCursor(
-            int(raw_numeric) if raw_numeric is not None else None,
-            str(last.get("voucher_no", "") or ""),
-        )
-    return Page(items=tuple(rows), total=total, next_cursor=next_cursor)
+    return [dict(row) for row in cursor.fetchall()]
 
 
 class EstimatesRepository:
@@ -121,56 +88,24 @@ class EstimatesRepository:
         self._db = db_manager
         self._logger = getattr(db_manager, "logger", logging.getLogger(__name__))
 
-    @property
-    def _conn(self):
-        return getattr(self._db, "conn", None)
-
-    @property
-    def _cursor(self):
-        return getattr(self._db, "cursor", None)
-
     def generate_voucher_no(self) -> str:
-        cursor = self._cursor
-        if not cursor:
-            return f"ERR{datetime.now().strftime('%Y%m%d%H%M%S')}"
-        try:
-            cursor.execute(
-                "SELECT MAX(voucher_no_int) FROM estimates WHERE voucher_no_int IS NOT NULL"
-            )
-            result = cursor.fetchone()
-            if result and result[0] is not None:
-                return str(int(result[0]) + 1)
-            return "1"
-        except (sqlite3.Error, ValueError, TypeError) as exc:
-            try:
-                cursor.execute(
-                    "SELECT MAX(CAST(voucher_no AS INTEGER)) FROM estimates WHERE voucher_no GLOB '[0-9]*'"
-                )
-                result = cursor.fetchone()
-                if result and result[0] is not None:
-                    return str(int(result[0]) + 1)
-                return "1"
-            except sqlite3.Error, ValueError, TypeError:
-                self._logger.error(
-                    "DB error generating voucher number: %s", exc, exc_info=True
-                )
-                return f"ERR{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        with storage_errors(self._logger, "Could not find the next voucher number"):
+            _, cursor = open_connection(self._db)
+            cursor.execute("SELECT MAX(voucher_no_int) FROM estimates")
+            highest = cursor.fetchone()[0]
+            return "1" if highest is None else str(int(highest) + 1)
 
-    def get_estimate_by_voucher(self, voucher_no: str):
-        conn, cursor = self._conn, self._cursor
-        if not conn or not cursor:
-            self._logger.error(
-                "Cannot get estimate %s: No active database connection", voucher_no
-            )
-            return None
-        try:
-            conn.execute("BEGIN TRANSACTION")
+    def get_estimate_by_voucher(self, voucher_no: str) -> dict[str, Any] | None:
+        """Return a saved estimate, or None when there is none with this number."""
+        with (
+            storage_errors(self._logger, f"Could not read estimate '{voucher_no}'"),
+            read_transaction(self._db) as cursor,
+        ):
             cursor.execute(
                 "SELECT * FROM estimates WHERE voucher_no = ?", (voucher_no,)
             )
             estimate = cursor.fetchone()
-            if not estimate:
-                conn.rollback()
+            if estimate is None:
                 return None
             cursor.execute(
                 "SELECT ei.* "
@@ -179,70 +114,18 @@ class EstimatesRepository:
                 "ORDER BY ei.is_return, ei.is_silver_bar, ei.id",
                 (voucher_no,),
             )
-            items = cursor.fetchall()
-            conn.commit()
             return {
                 "header": dict(estimate),
-                "items": [self._snapshot_item(item) for item in items],
+                "items": [self._snapshot_item(item) for item in cursor.fetchall()],
             }
-        except sqlite3.Error as exc:
-            conn.rollback()
-            self._logger.error(
-                "DB Error getting estimate %s: %s", voucher_no, exc, exc_info=True
-            )
-            return None
-        except Exception as exc:  # noqa: BLE001
-            conn.rollback()
-            self._logger.error(
-                "Unexpected error getting estimate %s: %s",
-                voucher_no,
-                exc,
-                exc_info=True,
-            )
-            return None
 
-    def get_estimate_history_page(
-        self,
-        *,
-        date_from: str | None = None,
-        date_to: str | None = None,
-        voucher_search: str | None = None,
-        cursor: EstimateHistoryCursor | None = None,
-        limit: int = 500,
-    ) -> Page[dict[str, Any], EstimateHistoryCursor]:
-        db_cursor = self._cursor
-        if not db_cursor:
-            return Page(items=(), total=0, next_cursor=None)
-        try:
-            return fetch_estimate_history_page(
-                db_cursor,
-                date_from=date_from,
-                date_to=date_to,
-                voucher_search=voucher_search,
-                page_cursor=cursor,
-                limit=limit,
-            )
-        except sqlite3.Error:
-            self._logger.exception("DB Error getting estimate-history page")
-            raise
-
-    def get_first_estimate_date(self):
-        """Return the earliest estimate date (yyyy-MM-dd) or None when unavailable."""
-        cursor = self._cursor
-        if not cursor:
-            return None
-        try:
-            cursor.execute("SELECT MIN(date) AS first_date FROM estimates")
-            row = cursor.fetchone()
-            if not row:
-                return None
-            first_date = row["first_date"] if isinstance(row, sqlite3.Row) else row[0]
+    def get_first_estimate_date(self) -> str | None:
+        """Return the earliest estimate date (yyyy-MM-dd), None without estimates."""
+        with storage_errors(self._logger, "Could not read the first estimate date"):
+            _, cursor = open_connection(self._db)
+            cursor.execute("SELECT MIN(date) FROM estimates")
+            first_date = cursor.fetchone()[0]
             return str(first_date) if first_date else None
-        except sqlite3.Error as exc:
-            self._logger.error(
-                "DB Error getting first estimate date: %s", exc, exc_info=True
-            )
-            return None
 
     def save_estimate_atomic(
         self,
@@ -262,21 +145,15 @@ class EstimatesRepository:
         None for a new one. A new estimate never replaces a saved one, and an
         opened estimate given another number moves there with its bars.
         """
-        conn, cursor = self._conn, self._cursor
-        if not conn or not cursor:
-            self._set_last_error(
-                "Cannot save estimate: no active database connection is available."
-            )
-            return EstimateSaveResult(False, error_detail=self._db.last_error)
-        transaction_started = False
-        regular_items_list: list[dict] = []
-        return_items_list: list[dict] = []
-        try:
-            self._set_last_error(None)
-            regular_items_list = [dict(item) for item in regular_items or []]
-            return_items_list = [dict(item) for item in return_items or []]
-            conn.execute("BEGIN IMMEDIATE")
-            transaction_started = True
+        regular_items_list = [dict(item) for item in regular_items or []]
+        return_items_list = [dict(item) for item in return_items or []]
+        with (
+            storage_errors(self._logger, f"Could not save estimate '{voucher_no}'"),
+            self._explained_integrity_errors(
+                voucher_no, regular_items_list + return_items_list
+            ),
+            write_transaction(self._db) as cursor,
+        ):
             self._claim_voucher(cursor, voucher_no, original_voucher_no)
 
             note = totals.get("note", "")
@@ -398,67 +275,38 @@ class EstimatesRepository:
                     params,
                 )
 
-            inventory = SilverBarSynchronizationRepository.apply(
+            result = SilverBarSynchronizationRepository.apply(
                 cursor, voucher_no, inventory_plan
             )
             if draft_token is not None:
                 cursor.execute(
                     "DELETE FROM estimate_draft WHERE token = ?", (draft_token,)
                 )
-            conn.commit()
-            transaction_started = False
-            self._set_last_error(None)
-            self._logger.info(
-                "Saved estimate %s (%s): %s lines; bars +%s ~%s -%s",
-                voucher_no,
-                "new"
-                if original_voucher_no is None
-                else "updated"
-                if original_voucher_no == voucher_no
-                else f"moved from {original_voucher_no}",
-                len(params),
-                inventory.added,
-                inventory.updated,
-                inventory.removed,
-            )
-            return EstimateSaveResult(
-                True,
-                bars_added=inventory.added,
-                bars_updated=inventory.updated,
-                bars_removed=inventory.removed,
-            )
-        except sqlite3.IntegrityError as exc:
-            detail_message = self._diagnose_integrity_error(
-                exc, regular_items_list + return_items_list
-            )
-            self._logger.error(
-                "DB integrity error saving estimate %s: %s",
-                voucher_no,
-                exc,
-                exc_info=True,
-            )
-            self._set_last_error(
-                detail_message
-                or f"Database integrity error while saving estimate '{voucher_no}': {exc}"
-            )
-            return EstimateSaveResult(False, error_detail=self._db.last_error)
-        except Exception as exc:
-            self._logger.error(
-                "Failed saving estimate %s: %s", voucher_no, exc, exc_info=True
-            )
-            self._set_last_error(f"Could not save estimate '{voucher_no}': {exc}")
-            return EstimateSaveResult(False, error_detail=self._db.last_error)
-        finally:
-            if transaction_started:
-                conn.rollback()
+        self._logger.info(
+            "Saved estimate %s (%s): %s lines; bars +%s ~%s -%s",
+            voucher_no,
+            "new"
+            if original_voucher_no is None
+            else "updated"
+            if original_voucher_no == voucher_no
+            else f"moved from {original_voucher_no}",
+            len(params),
+            result.bars_added,
+            result.bars_updated,
+            result.bars_removed,
+        )
+        return result
 
     def estimate_exists(self, voucher_no: str) -> bool:
         """Say whether a saved estimate has this number; database errors raise."""
-        cursor = self._cursor
-        if cursor is None:
-            raise RuntimeError("The database is not open.")
-        cursor.execute("SELECT 1 FROM estimates WHERE voucher_no = ?", (voucher_no,))
-        return cursor.fetchone() is not None
+        with storage_errors(
+            self._logger, f"Could not look for estimate '{voucher_no}'"
+        ):
+            _, cursor = open_connection(self._db)
+            cursor.execute(
+                "SELECT 1 FROM estimates WHERE voucher_no = ?", (voucher_no,)
+            )
+            return cursor.fetchone() is not None
 
     def _claim_voucher(self, cursor, voucher_no: str, original: str | None) -> None:
         """Check the number under the write lock, moving the estimate if it changed."""
@@ -593,43 +441,31 @@ class EstimatesRepository:
     def preview_voucher_deletion(
         self, criteria: VoucherDeletionRange
     ) -> VoucherDeletionPreview:
-        return VoucherDeletionRepository(self._db).preview(criteria)
+        with storage_errors(self._logger):
+            return VoucherDeletionRepository(self._db).preview(criteria)
 
     def delete_voucher_range(
         self, preview: VoucherDeletionPreview
     ) -> VoucherDeletionResult:
-        return VoucherDeletionRepository(self._db).delete(preview)
+        with storage_errors(self._logger):
+            return VoucherDeletionRepository(self._db).delete(preview)
 
-    def delete_all_estimates(self) -> bool:
-        conn, cursor = self._conn, self._cursor
-        if not conn or not cursor:
-            return False
-        try:
+    def delete_all_estimates(self) -> None:
+        with (
+            storage_errors(self._logger, "Could not delete the estimates"),
+            write_transaction(self._db) as cursor,
+        ):
             cursor.execute("DELETE FROM estimate_items")
             cursor.execute("DELETE FROM estimate_draft")
             cursor.execute("DELETE FROM kept_drafts")
             cursor.execute("DELETE FROM estimates")
-            conn.commit()
-            return True
-        except sqlite3.Error as exc:
-            conn.rollback()
-            self._logger.error(
-                "DB Error deleting all estimates: %s", exc, exc_info=True
-            )
-            return False
 
-    def delete_single_estimate(self, voucher_no: str) -> bool:
-        conn, cursor = self._conn, self._cursor
-        if not conn or not cursor:
-            return False
-        if not voucher_no:
-            self._logger.error("No voucher number provided for deletion.")
-            return False
-        transaction_started = False
-        try:
-            self._set_last_error(None)
-            conn.execute("BEGIN IMMEDIATE")
-            transaction_started = True
+    def delete_single_estimate(self, voucher_no: str) -> None:
+        """Delete an estimate and its bars, unless a bar is in a list or was issued."""
+        with (
+            storage_errors(self._logger, f"Could not delete estimate '{voucher_no}'"),
+            write_transaction(self._db) as cursor,
+        ):
             cursor.execute(
                 f"""
                 SELECT 1 FROM silver_bars AS bars
@@ -640,74 +476,30 @@ class EstimatesRepository:
                 (voucher_no,),
             )
             if cursor.fetchone():
-                self._set_last_error(
+                raise RefusedError(
                     f"Estimate '{voucher_no}' cannot be deleted because its silver bars "
                     "are in a list or have been issued. "
                     "Keep this estimate to preserve the inventory records."
                 )
-                return False
-            deleted_bars_count = 0
-            affected_lists: set[int] = set()
-            silver_repo = getattr(self._db, "silver_bar_command_repo", None)
-            if silver_repo is not None:
-                deleted_bars_count, affected_lists = (
-                    silver_repo.delete_bars_for_estimate(voucher_no)
-                )
-            else:
-                cursor.execute(
-                    "DELETE FROM silver_bars WHERE estimate_voucher_no = ?",
-                    (voucher_no,),
-                )
-                deleted_bars_count = cursor.rowcount
-
+            cursor.execute(
+                "DELETE FROM silver_bars WHERE estimate_voucher_no = ?", (voucher_no,)
+            )
+            bars = cursor.rowcount
             cursor.execute(
                 "DELETE FROM estimate_items WHERE voucher_no = ?", (voucher_no,)
             )
-            deleted_items_count = cursor.rowcount
+            items = cursor.rowcount
             cursor.execute("DELETE FROM estimates WHERE voucher_no = ?", (voucher_no,))
-            deleted_estimate_count = cursor.rowcount
-
-            if silver_repo is not None and affected_lists:
-                silver_repo.cleanup_empty_lists(affected_lists)
-
-            conn.commit()
-            transaction_started = False
-            if deleted_estimate_count > 0:
-                self._logger.info(
-                    "Deleted estimate %s with %s items and %s silver bars.",
-                    voucher_no,
-                    deleted_items_count,
-                    deleted_bars_count,
-                )
-                return True
-            self._logger.warning("Estimate %s not found for deletion.", voucher_no)
-            self._set_last_error(f"Estimate '{voucher_no}' was not found.")
-            return False
-        except Exception as exc:
-            self._set_last_error(f"Could not delete estimate '{voucher_no}': {exc}")
-            self._logger.error(
-                "Unexpected error deleting estimate %s: %s",
-                voucher_no,
-                exc,
-                exc_info=True,
-            )
-            return False
-        finally:
-            if transaction_started:
-                conn.rollback()
-
-    def _set_last_error(self, message: str | None) -> None:
-        try:
-            self._db.last_error = message
-        except Exception as exc:
-            self._logger.debug(
-                "Failed to store estimate repository error state: %s", exc
-            )
+            if cursor.rowcount < 1:
+                raise RefusedError(f"Estimate '{voucher_no}' was not found.")
+        self._logger.info(
+            "Deleted estimate %s with %s items and %s silver bars.",
+            voucher_no,
+            items,
+            bars,
+        )
 
     def _find_missing_item_codes(self, items: Iterable[dict]) -> List[str]:
-        cursor = self._cursor
-        if not cursor:
-            return []
         codes = []
         for item in items:
             code = (item.get("code") or "").strip()
@@ -722,6 +514,7 @@ class EstimatesRepository:
         normalized_map = {code: code.upper() for code in unique_codes}
         placeholders = ",".join("?" for _ in unique_codes)
         try:
+            _, cursor = open_connection(self._db)
             # Placeholder count is generated locally; values remain parameterized.
             cursor.execute(
                 f"SELECT code FROM items WHERE UPPER(code) IN ({placeholders})",  # noqa: S608
@@ -779,6 +572,19 @@ class EstimatesRepository:
             f"Item codes {joined} are not defined in the item master. "
             "Please add or correct them before saving."
         )
+
+    @contextmanager
+    def _explained_integrity_errors(
+        self, voucher_no: str, items: list[dict]
+    ) -> Iterator[None]:
+        """Name the item codes behind a refused save where that is the reason."""
+        try:
+            yield
+        except sqlite3.IntegrityError as exc:
+            raise StorageError(
+                self._diagnose_integrity_error(exc, items)
+                or f"Database integrity error while saving estimate '{voucher_no}': {exc}"
+            ) from exc
 
     def _diagnose_integrity_error(
         self, exc: sqlite3.IntegrityError, items: Iterable[dict]

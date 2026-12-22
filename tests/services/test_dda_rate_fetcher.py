@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from silverestimate.infrastructure.settings import SettingsKey
 from silverestimate.services.dda_rate_fetcher import (
     DDA_AGRA_MOHAR_ITEM_ID,
     DDA_CURRENT_RATES_URL,
@@ -74,24 +75,6 @@ class _Fetch:
             lambda: bool(self.snapshots or self.failures), timeout=WAIT_MS
         )
         return self
-
-
-class _Settings:
-    def __init__(self):
-        self.values = {}
-
-    def value(self, key, default=None, type=None):  # noqa: A002
-        del type
-        return self.values.get(key, default)
-
-    def setValue(self, key, value):
-        self.values[key] = value
-
-    def remove(self, key):
-        self.values.pop(key, None)
-
-    def sync(self):
-        return None
 
 
 def test_parse_selects_exact_item_id_and_uses_final_rate_not_base_rate():
@@ -254,8 +237,8 @@ def test_parser_ignores_unknown_fields_for_forward_compatibility():
     assert parse_current_rates(payload).final_rate == 123456.5
 
 
-def test_snapshot_store_round_trip_marks_snapshot_as_cached():
-    settings = _Settings()
+def test_snapshot_store_round_trip_marks_snapshot_as_cached(make_settings):
+    settings = make_settings()
     store = DdaSnapshotStore(settings_provider=lambda: settings)
     snapshot = parse_current_rates(
         _payload(),
@@ -272,13 +255,13 @@ def test_snapshot_store_round_trip_marks_snapshot_as_cached():
     assert restored.server_time == snapshot.server_time
 
 
-def test_snapshot_store_ignores_wrong_item_id():
-    settings = _Settings()
+def test_snapshot_store_ignores_wrong_item_id(make_settings):
+    settings = make_settings()
     store = DdaSnapshotStore(settings_provider=lambda: settings)
     snapshot = parse_current_rates(_payload())
     store.save(snapshot)
-    cached = json.loads(next(iter(settings.values.values())))
+    cached = json.loads(settings.get_text(SettingsKey.RATES_VERIFIED_SNAPSHOT))
     cached["item_id"] = "wrong"
-    settings.values[next(iter(settings.values))] = json.dumps(cached)
+    settings.set(SettingsKey.RATES_VERIFIED_SNAPSHOT, json.dumps(cached))
 
     assert store.load() is None

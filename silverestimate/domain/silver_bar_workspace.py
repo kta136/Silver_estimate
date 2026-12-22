@@ -21,12 +21,6 @@ def normalize_weight_prefix(text: str) -> str:
 
 
 @dataclass(frozen=True)
-class BarWeightCursor:
-    weight: float
-    bar_id: int
-
-
-@dataclass(frozen=True)
 class BarListSnapshot:
     details: dict[str, Any]
     bars: tuple[dict[str, Any], ...]

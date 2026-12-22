@@ -301,7 +301,3 @@ def column_width_limits() -> dict[int, tuple[int, int]]:
 
 def navigation_columns() -> tuple[int, ...]:
     return NAVIGATION_COLUMNS
-
-
-def first_navigation_column() -> int:
-    return NAVIGATION_COLUMNS[0] if NAVIGATION_COLUMNS else COL_CODE

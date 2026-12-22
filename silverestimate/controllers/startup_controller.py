@@ -22,19 +22,7 @@ from silverestimate.services.auth_service import (
 from silverestimate.ui.maintenance_progress import MaintenanceProgressDialog
 
 if TYPE_CHECKING:
-    from silverestimate.persistence.database_manager import DatabaseManager as DbManager
-
-# Lazy-loaded and monkeypatch-friendly alias used by tests.
-DatabaseManager = None
-
-
-def _resolve_database_manager():
-    global DatabaseManager
-    if DatabaseManager is None:
-        from silverestimate.persistence.database_manager import DatabaseManager as _DBM
-
-        DatabaseManager = _DBM
-    return DatabaseManager
+    from silverestimate.persistence.database_manager import DatabaseManager
 
 
 class StartupStatus(Enum):
@@ -51,7 +39,7 @@ class StartupResult:
     """Structured result returned by :class:`StartupController`."""
 
     status: StartupStatus
-    db: DbManager | None = None
+    db: DatabaseManager | None = None
     silent_wipe: bool = False
 
 
@@ -86,7 +74,7 @@ class StartupController:
             )
             return StartupResult(status=StartupStatus.FAILED)
 
-        if isinstance(auth_result, AuthenticationResult) and auth_result.is_wipe:
+        if auth_result is not None and auth_result.is_wipe:
             silent = auth_result.silent
             if not silent:
                 self._logger.warning("Data wipe requested by operator")
@@ -248,9 +236,11 @@ class StartupController:
         self,
         password: str,
         device_secret: bytes,
-    ) -> DbManager | None:
+    ) -> DatabaseManager | None:
         """Prepare encrypted storage off-thread, then attach the UI writer."""
-        db_cls = _resolve_database_manager()
+        # Imported here, so the sign-in window does not wait for it.
+        from silverestimate.persistence.database_manager import DatabaseManager
+
         try:
             os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
         except OSError as exc:
@@ -266,7 +256,7 @@ class StartupController:
 
         try:
             progress = MaintenanceProgressDialog(
-                lambda: db_cls.prepare_startup(
+                lambda: DatabaseManager.prepare_startup(
                     DB_PATH, password=password, device_secret=device_secret
                 ),
                 "Opening Database",
@@ -277,11 +267,10 @@ class StartupController:
                 ),
             )
             try:
-                db_manager = cast("DbManager", progress.run_operation())
+                db_manager = cast(DatabaseManager, progress.run_operation())
             finally:
                 progress.deleteLater()
             db_manager.attach_prepared_connection()
-            self._start_background_preload(db_manager)
             self._logger.info("Database connection established")
             return db_manager
         except Exception as exc:
@@ -298,10 +287,3 @@ class StartupController:
             )
             QMessageBox.critical(self._parent, "Database Error", error_details)
             return None
-
-    def _start_background_preload(self, db_manager: DbManager) -> None:
-        """Warm caches during startup so MainWindow stays UI-focused."""
-        try:
-            db_manager.start_preload_item_cache()
-        except Exception as exc:
-            self._logger.debug("Item cache preload failed during startup: %s", exc)

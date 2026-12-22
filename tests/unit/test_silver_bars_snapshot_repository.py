@@ -89,54 +89,35 @@ def test_snapshot_repository_history_search_filters_by_note_and_status(tmp_path)
     _seed_snapshot_db(db_path)
 
     repo = SilverBarsSnapshotRepository(_connection_factory(db_path))
-    page = repo.search_history_bars_page(
+    [bar] = repo.search_history_bars(
         voucher_term="Delta",
         weight_text="13.0",
         status_text="Issued",
     )
 
-    assert [row["estimate_voucher_no"] for row in page.items] == ["V004"]
-    assert page.items[0]["list_identifier"] == "LIST-002"
-    assert page.total == 1
+    assert bar["estimate_voucher_no"] == "V004"
+    assert bar["list_identifier"] == "LIST-002"
 
 
-def test_snapshot_repository_closes_connections_after_queries():
-    class _CursorStub:
-        def execute(self, query, params):
-            self.query = query
-            self.params = params
+def test_snapshot_repository_closes_connections_after_queries(tmp_path):
+    db_path = tmp_path / "snapshot.sqlite"
+    _seed_snapshot_db(db_path)
+    opened = []
 
-        def fetchall(self):
-            return [{"estimate_voucher_no": "V001"}]
+    def connect(cancel_event=None):
+        opened.append(_connection_factory(db_path)(cancel_event))
+        return opened[-1]
 
-    class _ConnectionStub:
-        def __init__(self):
-            self.closed = False
-            self.cursor_obj = _CursorStub()
+    repo = SilverBarsSnapshotRepository(connect)
+    [bar] = repo.search_history_bars(voucher_term="V001")
 
-        def execute(self, query):
-            self.begun = query
-
-        def create_function(self, *_args):
-            pass
-
-        def cursor(self):
-            return self.cursor_obj
-
-        def close(self):
-            self.closed = True
-
-    repo = SilverBarsSnapshotRepository("unused.sqlite")
-    conn = _ConnectionStub()
-    repo._connect = lambda: conn  # type: ignore[method-assign]
-
-    page = repo.search_history_bars_page(voucher_term="V001", include_total=False)
-
-    assert page.items == ({"estimate_voucher_no": "V001"},)
-    assert conn.closed is True
+    assert bar["estimate_voucher_no"] == "V001"
+    [connection] = opened
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connection.execute("SELECT 1")
 
 
-def test_list_history_pages_include_empty_lists_and_complete_totals(tmp_path):
+def test_list_history_includes_empty_lists_and_complete_totals(tmp_path):
     path = tmp_path / "snapshot.sqlite"
     _seed_snapshot_db(path)
     with closing(sqlite3.connect(path)) as conn, conn:
@@ -149,25 +130,13 @@ def test_list_history_pages_include_empty_lists_and_complete_totals(tmp_path):
             "VALUES (10, 125.5, 12.55, 1)"
         )
     repo = SilverBarsSnapshotRepository(_connection_factory(path))
-    first = repo.get_list_history_page(limit=1)
-    assert first.total == 3
-    assert first.items[0]["list_id"] == 3
-    assert first.items[0]["bar_count"] == 0
-    assert first.items[0]["weight"] == first.items[0]["fine_weight"] == 0
-    assert first.next_cursor == 3
+    empty, issued, active = repo.get_list_history()
 
-    second = repo.get_list_history_page(
-        cursor=first.next_cursor, limit=1, include_total=False
-    )
-    assert second.total is None
-    assert second.items[0]["list_id"] == 2
-    last = repo.get_list_history_page(cursor=second.next_cursor, limit=1)
-    assert last.total == 3
-    assert last.next_cursor is None
-    assert last.items[0]["list_id"] == 1
-    assert last.items[0]["bar_count"] == 3
-    assert last.items[0]["weight"] == 31.5
-    assert last.items[0]["fine_weight"] == pytest.approx(33.22)
+    assert [row["list_id"] for row in (empty, issued, active)] == [3, 2, 1]
+    assert empty["bar_count"] == empty["weight"] == empty["fine_weight"] == 0
+    assert active["bar_count"] == 3
+    assert active["weight"] == 31.5
+    assert active["fine_weight"] == pytest.approx(33.22)
 
 
 @pytest.mark.parametrize(
@@ -181,11 +150,9 @@ def test_list_history_pages_include_empty_lists_and_complete_totals(tmp_path):
         ("Active", "Issued", []),
     ],
 )
-def test_list_history_search_and_state_filter_counts(tmp_path, state, search, ids):
+def test_list_history_search_and_state_filter(tmp_path, state, search, ids):
     path = tmp_path / "snapshot.sqlite"
     _seed_snapshot_db(path)
     repo = SilverBarsSnapshotRepository(_connection_factory(path))
-    page = repo.get_list_history_page(state=state, search_term=search)
-    assert [row["list_id"] for row in page.items] == ids
-    assert page.total == len(ids)
-    assert page.next_cursor is None
+    lists = repo.get_list_history(state=state, search_term=search)
+    assert [row["list_id"] for row in lists] == ids

@@ -7,9 +7,9 @@ import pytest
 from silverestimate.domain.estimate_entry import EstimateEntryRowState
 from silverestimate.domain.estimate_models import EstimateLineCategory
 from silverestimate.persistence.database_manager import DatabaseManager
-from silverestimate.ui.estimate_print_document import EstimatePrintDocument
-from silverestimate.ui.estimate_print_layout import build_modern_estimate_layout
+from silverestimate.ui.print_report import estimate_report
 from tests.factories import estimate_totals, regular_item
+from tests.print_support import report_text, summary_of
 
 
 def _bars_for(db, voucher_no):
@@ -25,7 +25,7 @@ def precision_db(tmp_path):
     db = DatabaseManager(
         str(tmp_path / "precision.db"), "test-pass", device_secret=b"P" * 32
     )
-    assert db.add_item("REG001", "Precision", 92.5, "WT", 1)
+    db.add_item("REG001", "Precision", 92.5, "WT", 1)
     yield db
     db.close()
 
@@ -35,7 +35,7 @@ def test_purity_above_100_survives_calculation_save_inventory_and_print(
     qtbot, precision_db, make_estimate_widget, category
 ):
     db = precision_db
-    assert db.update_item("REG001", "High Tunch", 125.5, "WT", 1, tunch="125.50%")
+    db.update_item("REG001", "High Tunch", 125.5, "WT", 1, tunch="125.50%")
     widget = make_estimate_widget(db)
     widget.voucher_edit.setText("HIGH")
     widget.item_table.replace_all_rows(
@@ -63,8 +63,7 @@ def test_purity_above_100_survives_calculation_save_inventory_and_print(
         bar = _bars_for(db, "HIGH")[0]
         assert bar["purity"] == 125.5
         assert bar["fine_weight"] == 12.55
-    document = EstimatePrintDocument.from_mapping(saved, show_tunch=True)
-    printed = build_modern_estimate_layout(document).normalized_text()
+    printed = report_text(estimate_report(saved, show_tunch=True))
     assert "125.50%" in printed and "125.50" in printed and "12.55" in printed
     assert widget.workflow_controller.apply_loaded_estimate(
         widget.presenter.load_estimate("HIGH")
@@ -129,8 +128,11 @@ def test_entry_save_inventory_history_and_print_agree(
     assert bar["fine_weight"] == 9.37
     assert saved["header"]["total_fine"] == 8.87
     from silverestimate.domain.estimate_totals import calculate_grand_total
+    from silverestimate.persistence.estimates_repository import (
+        fetch_estimate_history,
+    )
 
-    history = db.get_estimate_history_page().items[0]
+    [history] = fetch_estimate_history(db.conn.cursor())
     assert (
         calculate_grand_total(
             net_fine=history["total_fine"],
@@ -141,11 +143,7 @@ def test_entry_save_inventory_history_and_print_agree(
         )
         == 128.40
     )
-    document = EstimatePrintDocument.from_mapping(saved)
-    modern = build_modern_estimate_layout(document)
-    assert modern.fine_weight == "8.87"
-    metrics = {metric.label: metric.value for metric in modern.final_metrics}
-    assert metrics == {
+    assert summary_of(estimate_report(saved)) == {
         "Total Fine Weight (g)": "8.87",
         "Total Lbr Amt (₹)": "19",
         "Silver Value (₹)": "109",
@@ -167,14 +165,14 @@ def test_loading_printing_and_note_only_save_preserve_legacy_line_amounts(
     line = regular_item(
         gross=10.125, net_wt=10.125, fine=9.365625, wage=10.125, line_key="legacy"
     )
-    assert db.save_estimate_atomic(
+    db.save_estimate_atomic(
         "old",
         "2026-09-05",
         12.34,
         [line],
         [],
         estimate_totals(net_fine=9.365625, net_wage=10.125),
-    ).success
+    )
     before = db.get_estimate_by_voucher("old")
     widget = make_estimate_widget(db)
     assert widget.workflow_controller.apply_loaded_estimate(
@@ -182,8 +180,7 @@ def test_loading_printing_and_note_only_save_preserve_legacy_line_amounts(
     )
     row = widget.item_table.get_all_rows()[0]
     assert row.fine_weight == 9.365625 and row.wage_amount == 10.125
-    document = EstimatePrintDocument.from_mapping(before)
-    build_modern_estimate_layout(document)
+    estimate_report(before)
     assert db.get_estimate_by_voucher("old") == before
     widget.note_edit.setText("Note changed")
     assert widget.workflow_controller.save_estimate(continue_editing=True)

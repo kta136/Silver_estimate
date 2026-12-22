@@ -7,7 +7,7 @@ import sys
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont, QIcon
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QLabel,
@@ -190,13 +190,6 @@ class MainWindow(QMainWindow):
             self.logger.debug("Failed to apply window icon: %s", exc)
 
         self._configure_caption()
-
-        default_font = QFont("Arial", 8)
-        try:
-            self.print_font = self.settings_service.load_print_font(default_font)
-        except Exception as exc:
-            self.logger.warning("Failed to load print font settings: %s", exc)
-            self.print_font = default_font
 
         self.central_widget = QWidget()
         self.setCentralWidget(self.central_widget)

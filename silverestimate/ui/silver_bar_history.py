@@ -24,13 +24,12 @@ from PySide6.QtWidgets import (
 )
 
 from silverestimate.domain.numeric_policy import fixed_decimal
-from silverestimate.domain.pagination import Page, SilverBarHistoryCursor
 from silverestimate.domain.silver_bar_workspace import (
     BarListSnapshot,
     normalize_weight_prefix,
 )
 from silverestimate.infrastructure.latest_request_runner import LatestRequestRunner
-from silverestimate.infrastructure.paged_load_state import PagedLoadState
+from silverestimate.persistence.errors import StorageError
 from silverestimate.persistence.silver_bar_query_repository import (
     SilverBarsSnapshotRepository,
 )
@@ -43,7 +42,6 @@ from .models.silver_bar_history_models import (
     SilverBarListsHistoryModel,
 )
 from .modern_components import install_table_empty_state, polish_dense_table
-from .preview_build_worker import PreviewBuildController
 from .print_manager import PrintManager
 from .screen_widgets import (
     SCREEN_QSS,
@@ -82,23 +80,18 @@ class _BarsHistoryRequest:
     voucher_term: str
     weight_text: str
     status_text: str
-    cursor: SilverBarHistoryCursor | None
-    append: bool
 
 
-def _load_bars_history_page(
+def _load_bars(
     request: _BarsHistoryRequest, cancel_event: threading.Event
-):
+) -> list[dict[str, Any]]:
     repo = SilverBarsSnapshotRepository(
         request.connection_factory, cancel_event=cancel_event
     )
-    return request, repo.search_history_bars_page(
+    return repo.search_history_bars(
         voucher_term=request.voucher_term,
         weight_text=request.weight_text,
         status_text=request.status_text,
-        cursor=request.cursor,
-        include_total=not request.append,
-        limit=1000,
     )
 
 
@@ -107,18 +100,13 @@ class _ListsHistoryRequest:
     factory: Callable
     search_term: str
     state: str
-    cursor: int | None
-    append: bool
 
 
-def _load_lists_history_page(request: _ListsHistoryRequest, cancel: threading.Event):
+def _load_lists(
+    request: _ListsHistoryRequest, cancel: threading.Event
+) -> list[dict[str, Any]]:
     repo = SilverBarsSnapshotRepository(request.factory, cancel_event=cancel)
-    return request, repo.get_list_history_page(
-        search_term=request.search_term,
-        state=request.state,
-        cursor=request.cursor,
-        include_total=not request.append,
-    )
+    return repo.get_list_history(search_term=request.search_term, state=request.state)
 
 
 def _load_details(request: tuple[Callable, int], cancel: threading.Event):
@@ -148,23 +136,25 @@ class SilverBarHistoryDialog(QDialog):
         self._busy = False
         self._loading = [False, False]
         self._detail_intent = "view"
-        self._lists_page_state = PagedLoadState[dict[str, Any], int]()
-        self._bars_page_state = PagedLoadState[dict[str, Any], SilverBarHistoryCursor]()
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(150)
         self._search_timer.timeout.connect(self.refresh)
         self._lists_load_runner = LatestRequestRunner(
-            _load_lists_history_page, self, name="bar-list-history"
+            _load_lists, self, name="bar-list-history"
         )
         self._bars_load_runner = LatestRequestRunner(
-            _load_bars_history_page, self, name="silver-bar-history-loader"
+            _load_bars, self, name="silver-bar-history-loader"
         )
         self._detail_runner = LatestRequestRunner(
             _load_details, self, name="bar-history-details"
         )
-        self._lists_load_runner.result.connect(self._lists_ready)
-        self._bars_load_runner.result.connect(self._bars_ready)
+        self._lists_load_runner.result.connect(
+            lambda _, lists: self._show_results(0, lists)
+        )
+        self._bars_load_runner.result.connect(
+            lambda _, bars: self._show_results(1, bars)
+        )
         self._detail_runner.result.connect(self._details_ready)
         self._lists_load_runner.failed.connect(
             lambda _, error: self._load_error(0, error)
@@ -173,9 +163,6 @@ class SilverBarHistoryDialog(QDialog):
             lambda _, error: self._load_error(1, error)
         )
         self._detail_runner.failed.connect(self._details_error)
-        self._preview_builder = PreviewBuildController(
-            self, message="Preparing list for printing…"
-        )
         self.init_ui()
         if bar_weight:
             self.weight_edit.setText(bar_weight)
@@ -386,10 +373,6 @@ class SilverBarHistoryDialog(QDialog):
         self.status_label = label("", "Muted")
         self.status_label.setWordWrap(True)
         footer.addWidget(self.status_label, 1)
-        self.load_more_button = self._button(
-            "Load More", self.load_more, "Down on the last row also loads more"
-        )
-        footer.addWidget(self.load_more_button)
         self.open_button = self._button(
             "Open", self.open_selected_list, "Open selected list", "Enter"
         )
@@ -462,8 +445,6 @@ class SilverBarHistoryDialog(QDialog):
         self.detail_status = label("", "Muted")
         self.detail_status.setWordWrap(True)
         status_row.addWidget(self.detail_status, 1)
-        self.detail_more_button = self._button("Load More", self.load_more_details)
-        status_row.addWidget(self.detail_more_button)
         layout.addLayout(status_row)
         actions = QHBoxLayout()
         actions.setContentsMargins(16, 8, 12, 12)
@@ -544,9 +525,6 @@ class SilverBarHistoryDialog(QDialog):
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         table.setSortingEnabled(True)
-        table.horizontalHeader().setToolTip(
-            "Sort loaded rows; filters search all records."
-        )
         for column, width in widths.items():
             table.setColumnWidth(column, width)
         table.horizontalHeader().setSectionResizeMode(
@@ -620,10 +598,8 @@ class SilverBarHistoryDialog(QDialog):
         else:
             self.load_all_bars()
 
-    def load_lists(self, *, append=False):
-        if not append:
-            self._lists_page_state.reset()
-            self.lists_model.clear_rows()
+    def load_lists(self):
+        self.lists_model.clear_rows()
         self._loading[0] = True
         self._message("Loading lists…")
         self._lists_load_runner.submit(
@@ -631,16 +607,12 @@ class SilverBarHistoryDialog(QDialog):
                 self.db_manager.open_read_connection,
                 self.list_search_edit.text().strip(),
                 self.list_state_combo.currentText(),
-                self._lists_page_state.cursor,
-                append,
             )
         )
         self._update_actions()
 
-    def load_all_bars(self, *, append=False):
-        if not append:
-            self._bars_page_state.reset()
-            self.bars_model.clear_rows()
+    def load_all_bars(self):
+        self.bars_model.clear_rows()
         weight = self.weight_edit.text().strip()
         try:
             weight = normalize_weight_prefix(weight) if weight else ""
@@ -659,55 +631,26 @@ class SilverBarHistoryDialog(QDialog):
                 self.voucher_edit.text().strip(),
                 weight,
                 self.status_combo.currentData(),
-                self._bars_page_state.cursor,
-                append,
             )
         )
         self._update_actions()
 
-    def _apply_page(self, index, request, page):
-        state = self._lists_page_state if index == 0 else self._bars_page_state
+    def _show_results(self, index: int, rows: list[dict[str, Any]]) -> None:
         model = self.lists_model if index == 0 else self.bars_model
         table = self.lists_table if index == 0 else self.bars_table
-        normalized = Page(
-            page.items,
-            page.total if page.total is not None else state.total,
-            page.next_cursor,
-        )
-        state.apply(normalized, append=request.append)
-        if request.append:
-            model.append_rows(state.last_page_rows, total_count=state.total)
-        else:
-            model.set_rows(state.last_page_rows, total_count=state.total)
-            if model.rowCount():
-                table.selectRow(0)
+        model.set_rows(rows)
+        if rows:
+            table.selectRow(0)
         self._loading[index] = False
         if index == self.view_combo.currentIndex():
-            noun = "lists" if index == 0 else "bars"
-            self._message(
-                f"{state.loaded} of {state.total} {noun} · Enter open · Ctrl+P reprint"
-                + (" · Narrow filters to see more" if state.limit_reached else "")
-            )
+            found = count_label(len(rows), "list" if index == 0 else "bar")
+            self._message(f"{found} · Enter open · Ctrl+P reprint")
         self._update_actions()
-
-    def _lists_ready(self, _, value):
-        request, page = value
-        self._apply_page(0, request, page)
-
-    def _bars_ready(self, _, value):
-        request, page = value
-        self._apply_page(1, request, page)
 
     def _load_error(self, index, error):
         self._loading[index] = False
         self._message(f"Could not load records: {error}. F5 retries.", error=True)
         self._update_actions()
-
-    def load_more(self):
-        index = self.view_combo.currentIndex()
-        state = self._lists_page_state if index == 0 else self._bars_page_state
-        if not self._loading[index] and state.has_more:
-            (self.load_lists if index == 0 else self.load_all_bars)(append=True)
 
     def clear_filters(self):
         controls = (
@@ -748,12 +691,9 @@ class SilverBarHistoryDialog(QDialog):
         self.view_combo.setEnabled(not self._busy)
         self.clear_button.setVisible(self._filters_active())
         index = self.view_combo.currentIndex()
-        state = self._lists_page_state if index == 0 else self._bars_page_state
         self.open_button.setEnabled(
             not self._loading[index] and self._selected_list_id() is not None
         )
-        self.load_more_button.setVisible(state.has_more)
-        self.load_more_button.setEnabled(not self._loading[index])
         loaded = self.snapshot is not None and not self._busy
         self.reactivate_button.setEnabled(loaded)
         issued = bool(self.snapshot and self.snapshot.issued)
@@ -762,12 +702,6 @@ class SilverBarHistoryDialog(QDialog):
             loaded and issued and bool(self.snapshot.bars if self.snapshot else ())
         )
         self.preview_button.setEnabled(loaded and issued)
-        self.detail_more_button.setVisible(
-            bool(
-                self.snapshot
-                and self.list_bars_model.rowCount() < len(self.snapshot.bars)
-            )
-        )
 
     def open_selected_list(self, *_):
         if self._busy or self._loading[self.view_combo.currentIndex()]:
@@ -797,9 +731,7 @@ class SilverBarHistoryDialog(QDialog):
             return
         self.snapshot = snapshot
         self._show_snapshot_header(snapshot)
-        self.list_bars_model.set_rows(
-            list(snapshot.bars[:1500]), total_count=len(snapshot.bars)
-        )
+        self.list_bars_model.set_rows(list(snapshot.bars))
         weight = f"{fixed_decimal(snapshot.weight, 2)} g"
         fine = f"{fixed_decimal(snapshot.fine_weight, 2)} g"
         self.list_totals_label.set_values(
@@ -844,15 +776,6 @@ class SilverBarHistoryDialog(QDialog):
             f"Could not open list: {error}. Return to results and retry.", error=True
         )
 
-    def load_more_details(self):
-        if self.snapshot:
-            shown = self.list_bars_model.rowCount()
-            self.list_bars_model.append_rows(
-                list(self.snapshot.bars[shown : shown + 1500]),
-                total_count=len(self.snapshot.bars),
-            )
-            self._update_actions()
-
     def back_to_results(self):
         if self._busy:
             return
@@ -881,11 +804,10 @@ class SilverBarHistoryDialog(QDialog):
                 default_to_cancel=True,
             ):
                 return
-            result = self.db_manager.reactivate_silver_bar_list(snapshot.list_id)
-            if result.failure:
-                self._message(
-                    f"Could not reopen this list. {result.failure.message}", error=True
-                )
+            try:
+                self.db_manager.reactivate_silver_bar_list(snapshot.list_id)
+            except StorageError as exc:
+                self._message(f"Could not reopen this list. {exc}", error=True)
                 return
         self._choose_for_editing(snapshot.list_id)
 
@@ -904,34 +826,26 @@ class SilverBarHistoryDialog(QDialog):
             self._message("Open the active list for editing to print and issue it.")
             return
         snapshot = self.snapshot
-        manager = PrintManager(self.db_manager)
         self._busy = True
         self._update_actions()
-        self._preview_builder.start(
-            lambda: manager.build_silver_bar_list_preview_payload(
-                snapshot.details, snapshot.bars
-            ),
-            on_ready=lambda payload: self._print_ready(manager, payload, preview),
-            on_error=self._print_error,
-            empty_message="The list is empty.",
-        )
-
-    def _print_ready(self, manager, payload, preview):
+        error = False
         try:
+            manager = PrintManager()
+            payload = manager.bar_list_payload(snapshot.details, snapshot.bars)
             outcome = (
-                manager.show_preview(payload, parent_widget=self)
+                manager.show_preview(payload, self)
                 if preview
                 else manager.quick_print(payload)
             )
-            self._busy = False
-            self._message(
-                "List reprinted."
-                if outcome.succeeded
-                else outcome.message or "No print submitted.",
-                error=not outcome.succeeded and not outcome.cancelled,
-            )
+            if outcome.succeeded:
+                message = "List reprinted."
+            else:
+                message = outcome.message or "No print submitted."
+                error = not outcome.cancelled
         except Exception as exc:
-            self._print_error(str(exc))
+            message, error = f"Printing failed: {exc}", True
+        self._busy = False
+        self._message(message, error=error)
         self._update_actions()
         self._restore_detail_focus()
         QTimer.singleShot(0, self._restore_detail_focus)
@@ -945,13 +859,6 @@ class SilverBarHistoryDialog(QDialog):
         ):
             self.activateWindow()
             self.list_bars_table.setFocus()
-
-    def _print_error(self, message):
-        self._busy = False
-        self._message(f"Printing failed: {message}", error=True)
-        self._update_actions()
-        self._restore_detail_focus()
-        QTimer.singleShot(0, self._restore_detail_focus)
 
     def copy_rows(self):
         focus = QApplication.focusWidget()
@@ -990,15 +897,9 @@ class SilverBarHistoryDialog(QDialog):
                 if watched is not self.list_bars_table:
                     self.open_selected_list()
                 return True
-            if event.key() == Qt.Key.Key_Down:
-                if isinstance(watched, QLineEdit):
-                    self.tables.currentWidget().setFocus()
-                    return True
-                if (
-                    isinstance(watched, QTableView)
-                    and watched.currentIndex().row() == watched.model().rowCount() - 1
-                ):
-                    self.load_more_details() if watched is self.list_bars_table else self.load_more()
+            if event.key() == Qt.Key.Key_Down and isinstance(watched, QLineEdit):
+                self.tables.currentWidget().setFocus()
+                return True
         return super().eventFilter(watched, event)
 
     def accept(self):
@@ -1015,7 +916,6 @@ class SilverBarHistoryDialog(QDialog):
         self._lists_load_runner.shutdown()
         self._bars_load_runner.shutdown()
         self._detail_runner.shutdown()
-        self._preview_builder.shutdown()
 
     def done(self, result):
         if not self._closed:

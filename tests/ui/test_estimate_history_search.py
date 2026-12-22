@@ -5,6 +5,7 @@ from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import QDialog, QPushButton
 
 from silverestimate.persistence.database_manager import DatabaseManager
+from silverestimate.persistence.errors import RefusedError, StorageError
 from silverestimate.ui.estimate_history import EstimateHistoryDialog
 from tests.factories import estimate_totals, regular_item
 
@@ -13,10 +14,9 @@ TODAY = QDate.currentDate()
 
 def _save(db, voucher, days_from_today):
     date = TODAY.addDays(days_from_today).toString("yyyy-MM-dd")
-    result = db.save_estimate_atomic(
+    db.save_estimate_atomic(
         voucher, date, 100, [regular_item(code="REG")], [], estimate_totals()
     )
-    assert result.success, result.error_detail
 
 
 @pytest.fixture
@@ -24,7 +24,7 @@ def db(tmp_path):
     database = DatabaseManager(
         str(tmp_path / "history.db"), "test-pass", device_secret=b"H" * 32
     )
-    assert database.add_item("REG", "Regular", 90, "WT", 10)
+    database.add_item("REG", "Regular", 90, "WT", 10)
     # Two old ones, one of today, one dated ahead.
     for voucher, days in (("1", -40), ("2", -20), ("3", 0), ("4", 1)):
         _save(database, voucher, days)
@@ -34,7 +34,7 @@ def db(tmp_path):
 
 @pytest.fixture
 def dialog(qtbot, db):
-    window = EstimateHistoryDialog(db, None)
+    window = EstimateHistoryDialog(db)
     qtbot.addWidget(window)
     window.show()
     window.activateWindow()
@@ -151,16 +151,45 @@ def test_deleted_vouchers_are_remembered(dialog, qtbot, db, confirmations, monke
 
     _select(dialog, "2")
     confirmations.always("Delete Estimate")
+    shown = []
+
+    def refuse(_voucher):
+        raise RefusedError("its silver bars were issued")
+
     with monkeypatch.context() as failing:
-        failing.setattr(db, "delete_single_estimate", lambda _voucher: False)
+        failing.setattr(db, "delete_single_estimate", refuse)
         failing.setattr(
             "silverestimate.ui.estimate_history.QMessageBox.warning",
-            lambda *_args: None,
+            lambda *args: shown.append(args[1:]),
         )
         dialog.delete_selected_estimate()
     assert dialog.deleted_vouchers == set()
+    assert "its silver bars were issued" in shown[0][1]
 
     dialog.delete_selected_estimate()
     _loaded(qtbot, dialog)
     assert dialog.deleted_vouchers == {"2"}
     assert _vouchers(dialog) == ["1", "3", "4"]
+
+
+def test_printing_tells_a_failed_read_from_a_missing_estimate(
+    dialog, qtbot, db, monkeypatch
+):
+    _select(dialog, "2")
+    shown = []
+    monkeypatch.setattr(
+        "silverestimate.ui.estimate_history.QMessageBox.warning",
+        lambda *args: shown.append(args[2]),
+    )
+
+    def fail(_voucher):
+        raise StorageError("disk stopped answering")
+
+    monkeypatch.setattr(db, "get_estimate_by_voucher", fail)
+    dialog.print_estimate()
+    monkeypatch.setattr(db, "get_estimate_by_voucher", lambda _voucher: None)
+    dialog.print_estimate()
+
+    failed, missing = shown
+    assert "disk stopped answering" in failed
+    assert "disk stopped answering" not in missing

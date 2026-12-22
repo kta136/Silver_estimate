@@ -5,28 +5,6 @@ import pytest
 from silverestimate.services import settings_service
 
 
-class _SettingsStub:
-    def __init__(self, values=None):
-        self._values = dict(values or {})
-
-    def value(self, key, defaultValue=None, type=None):  # noqa: A002 - Qt signature
-        value = self._values.get(key, defaultValue)
-        if value is defaultValue:
-            return defaultValue
-        if type is not None and value is not None:
-            try:
-                return type(value)
-            except Exception:
-                return defaultValue
-        return value
-
-    def setValue(self, key, value):
-        self._values[key] = value
-
-    def sync(self):
-        return None
-
-
 class _WindowStub:
     def __init__(self, *, geometry_result=False, state_result=False):
         self.geometry_result = geometry_result
@@ -41,12 +19,6 @@ class _WindowStub:
     def restoreState(self, value):
         self.state_calls.append(value)
         return self.state_result
-
-
-def _build_service(monkeypatch, values):
-    settings = _SettingsStub(values)
-    monkeypatch.setattr(settings_service, "get_app_settings", lambda: settings)
-    return settings_service.SettingsService()
 
 
 @pytest.mark.parametrize(
@@ -79,9 +51,17 @@ def _build_service(monkeypatch, values):
     ],
 )
 def test_restore_geometry_reports_whether_anything_was_restored(
-    monkeypatch, stored, geometry_result, state_result, restored, state_calls
+    monkeypatch,
+    make_settings,
+    stored,
+    geometry_result,
+    state_result,
+    restored,
+    state_calls,
 ):
-    service = _build_service(monkeypatch, stored)
+    settings = make_settings(stored)
+    monkeypatch.setattr(settings_service, "get_app_settings", lambda: settings)
+    service = settings_service.SettingsService()
     window = _WindowStub(geometry_result=geometry_result, state_result=state_result)
 
     assert service.restore_geometry(window) is restored

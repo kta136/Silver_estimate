@@ -1,74 +1,62 @@
-import sqlite3
 import types
 
 import pytest
 from PySide6.QtCore import QItemSelectionModel, Qt
 
 from silverestimate.persistence.database_manager import DatabaseManager
-from silverestimate.persistence.items_repository import fetch_item_catalog_page
+from silverestimate.persistence.errors import StorageError
 from silverestimate.ui.application_theme import apply_light_application_theme
 from silverestimate.ui.item_master import ItemMasterWidget
 from tests.smoke.test_full_startup_smoke import _configure_smoke_font
 
-
-class _StubDbManager:
-    def __init__(self):
-        self._rows = [
-            {
-                "code": "ITM001",
-                "name": "Ring",
-                "tunch": None,
-                "purity": 92.5,
-                "wage_type": "WT",
-                "wage_rate": 10.0,
-            },
-            {
-                "code": "ITM002",
-                "name": "Anklet",
-                "tunch": "87 + loss",
-                "purity": 80.0,
-                "wage_type": "PC",
-                "wage_rate": 5.0,
-            },
-        ]
-        self.search_calls = []
-
-    def get_all_items(self):
-        return list(self._rows)
-
-    def search_items(self, term):
-        self.search_calls.append(term)
-        normalized = (term or "").strip().lower()
-        return [
-            row
-            for row in self._rows
-            if normalized in row["code"].lower() or normalized in row["name"].lower()
-        ]
-
-    def get_item_by_code(self, code):
-        for row in self._rows:
-            if row["code"] == code:
-                return dict(row)
-        return None
-
-    def add_item(self, *args, **kwargs):
-        del args, kwargs
-        return True
-
-    def update_item(self, *args, **kwargs):
-        del args, kwargs
-        return True
-
-    def delete_item(self, *args, **kwargs):
-        del args, kwargs
-        return True
+ITEMS = [
+    ("ITM001", "Ring", 92.5, "WT", 10.0),
+    ("ITM002", "Anklet", 80.0, "PC", 5.0, "87 + loss"),
+]
 
 
-def test_item_master_selection_populates_form_and_clear_resets(qtbot):
-    db = _StubDbManager()
-    main_window = types.SimpleNamespace(show_status_message=lambda *_args: None)
-    widget = ItemMasterWidget(db, main_window)
-    qtbot.addWidget(widget)
+@pytest.fixture
+def item_screen(qtbot, tmp_path):
+    """Open item screens on a real database, and stop them before it closes."""
+    db = DatabaseManager(str(tmp_path / "items.db"), "pass", device_secret=b"I" * 32)
+    opened = []
+
+    def open_screen(items=ITEMS, main_window=None):
+        for item in items:
+            db.add_item(*item)
+        widget = ItemMasterWidget(db, main_window)
+        qtbot.addWidget(widget)
+        opened.append(widget)
+        _wait_for_items(qtbot, widget)
+        return widget
+
+    yield open_screen
+    for widget in opened:
+        widget.shutdown_workers()
+    db.close()
+
+
+def _plain_items(*codes):
+    return [(code, f"Item {code}", 90, "WT", 0) for code in codes]
+
+
+def _wait_for_items(qtbot, widget):
+    qtbot.waitUntil(lambda: widget._item_count_label.text() != "Loading…")
+
+
+def _codes(widget):
+    model = widget.items_model
+    return [model.row_payload(row)["code"] for row in range(model.rowCount())]
+
+
+def _search(qtbot, widget, text):
+    widget.search_edit.setText(text)
+    widget.search_items()
+    _wait_for_items(qtbot, widget)
+
+
+def test_item_master_selection_populates_form_and_clear_resets(item_screen):
+    widget = item_screen()
     try:
         assert widget.items_model.rowCount() == 2
         assert widget._form_panel.minimumWidth() == 280
@@ -117,29 +105,8 @@ def test_item_master_selection_populates_form_and_clear_resets(qtbot):
         widget.deleteLater()
 
 
-def test_item_master_search_reloads_table_model(qtbot):
-    db = _StubDbManager()
-    widget = ItemMasterWidget(db)
-    qtbot.addWidget(widget)
-    try:
-        widget.search_edit.setText("ank")
-        widget.search_items()
-
-        assert db.search_calls == ["ank"]
-        assert widget.items_model.rowCount() == 1
-        assert widget.items_model.row_payload(0)["code"] == "ITM002"
-    finally:
-        widget.deleteLater()
-
-
-def test_item_master_accepts_numeric_and_text_tunch_above_100(qtbot, monkeypatch):
-    db = _StubDbManager()
-    widget = ItemMasterWidget(db)
-    qtbot.addWidget(widget)
-    saved = []
-    monkeypatch.setattr(
-        db, "add_item", lambda *args, **kwargs: saved.append((args, kwargs)) or True
-    )
+def test_item_master_accepts_numeric_and_text_tunch_above_100(qtbot, item_screen):
+    widget = item_screen()
     widget.code_edit.setText("HIGH")
     widget.name_edit.setText("High Tunch")
     widget.tunch_edit.setText("125.50% + loss")
@@ -149,15 +116,13 @@ def test_item_master_accepts_numeric_and_text_tunch_above_100(qtbot, monkeypatch
 
     widget.add_item()
 
-    assert len(saved) == 1
-    assert saved[0][0][2] == 125.5
-    assert saved[0][1]["tunch"] == "125.50% + loss"
+    saved = widget.db_manager.get_item_by_code("HIGH")
+    assert saved["purity"] == 125.5
+    assert saved["tunch"] == "125.50% + loss"
 
 
-def test_item_master_explains_a_mistake_beside_the_form(qtbot, monkeypatch):
-    db = _StubDbManager()
-    widget = ItemMasterWidget(db)
-    qtbot.addWidget(widget)
+def test_item_master_explains_a_mistake_beside_the_form(item_screen, monkeypatch):
+    widget = item_screen()
     widget.show()
     boxes = []
     monkeypatch.setattr(
@@ -189,26 +154,20 @@ def test_item_master_explains_a_mistake_beside_the_form(qtbot, monkeypatch):
         widget.deleteLater()
 
 
-def test_item_master_count_reads_naturally(qtbot):
-    db = _StubDbManager()
-    widget = ItemMasterWidget(db)
-    qtbot.addWidget(widget)
-    try:
-        assert widget._item_count_label.text() == "2 items"
-        widget.search_edit.setText("ank")
-        widget.search_items()
-        assert widget._item_count_label.text() == "1 match"
-        widget.search_edit.setText("zzzz")
-        widget.search_items()
-        assert widget._item_count_label.text() == "No matches"
-    finally:
-        widget.deleteLater()
+def test_item_master_count_reads_naturally(qtbot, item_screen):
+    widget = item_screen()
+    assert widget._item_count_label.text() == "2 items"
+    _search(qtbot, widget, "ank")
+    assert _codes(widget) == ["ITM002"]
+    assert widget._item_count_label.text() == "1 match"
+    _search(qtbot, widget, "itm")
+    assert widget._item_count_label.text() == "2 matches"
+    _search(qtbot, widget, "zzzz")
+    assert widget._item_count_label.text() == "No matches"
 
 
-def test_item_master_delete_names_the_action(qtbot, confirmations):
-    db = _StubDbManager()
-    widget = ItemMasterWidget(db)
-    qtbot.addWidget(widget)
+def test_item_master_delete_names_the_action(item_screen, confirmations):
+    widget = item_screen()
     try:
         widget.items_table.selectRow(0)
         code = widget.code_edit.text()
@@ -220,25 +179,42 @@ def test_item_master_delete_names_the_action(qtbot, confirmations):
         widget.deleteLater()
 
 
-def test_item_master_lists_codes_from_a_to_z(qtbot):
-    db = _StubDbManager()
-    db._rows.reverse()
-    widget = ItemMasterWidget(db)
-    qtbot.addWidget(widget)
+def test_item_master_lists_codes_from_a_to_z(item_screen):
+    widget = item_screen(reversed(ITEMS))
 
     header = widget.items_table.horizontalHeader()
     assert header.sortIndicatorSection() == 0
     assert header.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
-    codes = [
-        widget.items_model.row_payload(row)["code"]
-        for row in range(widget.items_model.rowCount())
-    ]
-    assert codes == ["ITM001", "ITM002"]
+    assert _codes(widget) == ["ITM001", "ITM002"]
 
 
-def test_item_master_marks_the_field_and_keeps_its_buttons_in_place(qtbot):
-    widget = ItemMasterWidget(_StubDbManager())
-    qtbot.addWidget(widget)
+def test_a_long_catalog_is_listed_and_sorted_in_full(qtbot, item_screen):
+    widget = item_screen([("LAST", "Fine Item", 125.5, "WT", 0)])
+    widget.db_manager.upsert_item_catalog(
+        [
+            {
+                "code": f"I{number:04}",
+                "name": "Item",
+                "purity": 90,
+                "wage_type": "WT",
+                "wage_rate": 0,
+            }
+            for number in range(1200)
+        ]
+    )
+    widget.load_items()
+    _wait_for_items(qtbot, widget)
+
+    assert widget._item_count_label.text() == "1201 items"
+    assert _codes(widget)[-1] == "LAST"
+
+    # The highest purity comes last by code, and is still found by sorting.
+    widget.items_table.sortByColumn(3, Qt.SortOrder.DescendingOrder)
+    assert _codes(widget)[0] == "LAST"
+
+
+def test_item_master_marks_the_field_and_keeps_its_buttons_in_place(item_screen):
+    widget = item_screen()
     widget.show()
     try:
         layout = widget._form_panel.layout()
@@ -264,12 +240,9 @@ def test_item_master_marks_the_field_and_keeps_its_buttons_in_place(qtbot):
 
 
 def test_item_master_unsaved_prompt_keeps_edits_on_cancel_and_restores_on_discard(
-    qtbot, confirmations
+    item_screen, confirmations
 ):
-    widget = ItemMasterWidget(
-        _StubDbManager(), types.SimpleNamespace(show_status_message=lambda *_: None)
-    )
-    qtbot.addWidget(widget)
+    widget = item_screen()
     widget.items_table.selectRow(0)
     original = widget.name_edit.text()
     original_code = widget.code_edit.text()
@@ -289,13 +262,9 @@ def test_item_master_unsaved_prompt_keeps_edits_on_cancel_and_restores_on_discar
     assert confirmations.shown[-1].startswith("Unsaved Item Changes")
 
 
-def test_a_long_item_name_shows_its_start_in_the_form(qtbot):
+def test_a_long_item_name_shows_its_start_in_the_form(item_screen):
     long_name = "Very Long Descriptive Jewellery Item Name Number 7 With Extra Words"
-    db = _StubDbManager()
-    db._rows[0]["name"] = long_name
-    main_window = types.SimpleNamespace(show_status_message=lambda *_args: None)
-    widget = ItemMasterWidget(db, main_window)
-    qtbot.addWidget(widget)
+    widget = item_screen([("ITM001", long_name, 92.5, "WT", 10.0)])
     widget.resize(1280, 640)
     widget.show()
     try:
@@ -315,14 +284,12 @@ def test_a_long_item_name_shows_its_start_in_the_form(qtbot):
         widget.deleteLater()
 
 
-def test_the_form_fits_a_1280x720_screen_without_scrolling(qtbot, qt_application_state):
+def test_the_form_fits_a_1280x720_screen_without_scrolling(
+    qtbot, qt_application_state, item_screen
+):
     _configure_smoke_font(qt_application_state)
     apply_light_application_theme(qt_application_state)
-    widget = ItemMasterWidget(
-        _StubDbManager(),
-        types.SimpleNamespace(show_status_message=lambda *_args: None),
-    )
-    qtbot.addWidget(widget)
+    widget = item_screen()
     # Offscreen the menu bar is inside the window; on Windows it is in the
     # title bar, so this is a little stricter than the real thing.
     widget.resize(1280, 629)
@@ -353,100 +320,37 @@ def test_the_form_fits_a_1280x720_screen_without_scrolling(qtbot, qt_application
     )
 
 
-class _CatalogDb:
-    """A real item table behind the synchronous path of the item screen."""
-
-    def __init__(self, codes):
-        self.conn = sqlite3.connect(":memory:")
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute(
-            "CREATE TABLE items(code TEXT PRIMARY KEY COLLATE NOCASE, name TEXT, "
-            "purity REAL, wage_type TEXT, wage_rate REAL, tunch TEXT)"
-        )
-        self.page_size = 1000
-        for code in codes:
-            self.add_item(code, f"Item {code}", 90, "WT", 0)
-
-    def search_items_page(self, term, *, cursor=None, limit=1000):
-        del limit
-        return fetch_item_catalog_page(
-            self.conn.cursor(), term, page_cursor=cursor, limit=self.page_size
-        )
-
-    def add_item(self, code, name, purity, wage_type, wage_rate, tunch=None):
-        self.conn.execute(
-            "INSERT INTO items VALUES (?,?,?,?,?,?)",
-            (code, name, purity, wage_type, wage_rate, tunch),
-        )
-        return True
-
-    def get_item_by_code(self, code):
-        row = self.conn.execute(
-            "SELECT * FROM items WHERE code = ?", (code,)
-        ).fetchone()
-        return dict(row) if row else None
-
-    def delete_item(self, code):
-        self.conn.execute("DELETE FROM items WHERE code = ?", (code,))
-        return True
-
-
-@pytest.fixture
-def catalog():
-    """Build item tables and close them after the test."""
-    opened = []
-
-    def build(codes):
-        opened.append(_CatalogDb(codes))
-        return opened[-1]
-
-    yield build
-    for database in opened:
-        database.conn.close()
-
-
-def _codes(widget):
-    model = widget.items_model
-    return [model.row_payload(row)["code"] for row in range(model.rowCount())]
-
-
-def _search(widget, text):
-    widget.search_edit.setText(text)
-    widget.search_items()
-
-
-def test_search_lists_items_starting_with_the_term_first(qtbot, catalog):
-    widget = ItemMasterWidget(catalog(["AXB", "BA1", "BZ1", "CC1"]))
-    qtbot.addWidget(widget)
+def test_search_lists_items_starting_with_the_term_first(qtbot, item_screen):
+    widget = item_screen(_plain_items("AXB", "BA1", "BZ1", "CC1"))
     header = widget.items_table.horizontalHeader()
     assert _codes(widget) == ["AXB", "BA1", "BZ1", "CC1"]
 
-    _search(widget, "b")
+    _search(qtbot, widget, "b")
     assert _codes(widget) == ["BA1", "BZ1", "AXB"]
 
     # Clearing the search goes back to the catalog in code order.
-    _search(widget, "")
+    _search(qtbot, widget, "")
     assert _codes(widget) == ["AXB", "BA1", "BZ1", "CC1"]
     assert header.sortIndicatorSection() == 0
 
     # A column the user chose to sort by stays, with and without a search.
     widget.items_table.sortByColumn(0, Qt.SortOrder.DescendingOrder)
-    _search(widget, "b")
+    _search(qtbot, widget, "b")
     assert _codes(widget) == ["BZ1", "BA1", "AXB"]
-    _search(widget, "")
+    _search(qtbot, widget, "")
     assert _codes(widget) == ["CC1", "BZ1", "BA1", "AXB"]
 
 
-def test_saving_and_deleting_keep_the_search(qtbot, catalog, confirmations):
-    db = catalog(["KEEP1", "OTHER1"])
-    widget = ItemMasterWidget(db, types.SimpleNamespace(show_status_message=print))
-    qtbot.addWidget(widget)
-    _search(widget, "KEEP")
+def test_saving_and_deleting_keep_the_search(qtbot, item_screen, confirmations):
+    widget = item_screen(_plain_items("KEEP1", "OTHER1"))
+    db = widget.db_manager
+    _search(qtbot, widget, "KEEP")
 
     widget.code_edit.setText("KEEP2")
     widget.name_edit.setText("Second")
     widget.purity_edit.setText("90")
     widget.add_item()
+    _wait_for_items(qtbot, widget)
     assert widget.search_edit.text() == "KEEP"
     assert _codes(widget) == ["KEEP1", "KEEP2"]
 
@@ -454,35 +358,21 @@ def test_saving_and_deleting_keep_the_search(qtbot, catalog, confirmations):
     widget.on_item_selected()
     confirmations.always("Delete Item")
     widget.delete_item()
+    _wait_for_items(qtbot, widget)
     assert _codes(widget) == ["KEEP2"]
 
     # An import reloads the list the same way.
-    db.add_item("KEEP3", "Third", 90, "WT", 0)
-    db.add_item("OTHER2", "Other", 90, "WT", 0)
+    for item in _plain_items("KEEP3", "OTHER2"):
+        db.add_item(*item)
     widget.load_items()
+    _wait_for_items(qtbot, widget)
     assert _codes(widget) == ["KEEP2", "KEEP3"]
 
 
-def test_load_more_continues_the_search_on_screen(qtbot, catalog):
-    db = catalog(["AA1", "AA2", "AA3", "BB1", "BB2"])
-    db.page_size = 2
-    widget = ItemMasterWidget(db)
-    qtbot.addWidget(widget)
-    _search(widget, "AA")
-    assert _codes(widget) == ["AA1", "AA2"]
-
-    # Typed, but not searched for yet.
-    widget.search_edit.setText("BB")
-    widget._load_more_items()
-
-    assert _codes(widget) == ["AA1", "AA2", "AA3"]
-
-
 def test_escape_clears_a_new_item_and_one_whose_row_is_filtered_out(
-    qtbot, catalog, confirmations
+    qtbot, item_screen, confirmations
 ):
-    widget = ItemMasterWidget(catalog(["AA1", "BB1"]))
-    qtbot.addWidget(widget)
+    widget = item_screen(_plain_items("AA1", "BB1"))
     widget.name_edit.setText("Half typed")
 
     # Typed work is asked about, as when leaving an item being edited.
@@ -496,7 +386,7 @@ def test_escape_clears_a_new_item_and_one_whose_row_is_filtered_out(
     widget.items_table.selectRow(0)
     widget.on_item_selected()
     assert widget.code_edit.text() == "AA1"
-    _search(widget, "BB")
+    _search(qtbot, widget, "BB")
     qtbot.keyClick(widget, Qt.Key.Key_Escape)
     assert widget.code_edit.text() == ""
     assert not widget.code_edit.isReadOnly()
@@ -507,7 +397,7 @@ def test_stopping_the_workers_ends_the_search_thread_for_good(qtbot, tmp_path):
     widget = ItemMasterWidget(db)
     qtbot.addWidget(widget)
     try:
-        assert db.add_item("AA1", "Item", 90, "WT", 0)
+        db.add_item("AA1", "Item", 90, "WT", 0)
         widget.search_edit.setText("AA")
 
         widget.shutdown_workers()
@@ -519,3 +409,54 @@ def test_stopping_the_workers_ends_the_search_thread_for_good(qtbot, tmp_path):
         widget.load_items()
     finally:
         db.close()
+
+
+@pytest.mark.parametrize(
+    "failing, title",
+    [
+        ("get_item_by_code", "Item Not Added"),
+        ("add_item", "Item Not Added"),
+        ("update_item", "Item Not Saved"),
+        ("delete_item", "Item Not Deleted"),
+    ],
+)
+def test_a_failed_change_says_why_and_keeps_the_form(
+    item_screen, monkeypatch, confirmations, failing, title
+):
+    notes = []
+    widget = item_screen(
+        main_window=types.SimpleNamespace(
+            show_status_message=lambda *_args: None,
+            show_toast=lambda *args, **_: notes.append(args),
+        )
+    )
+    shown = []
+    monkeypatch.setattr(
+        "silverestimate.ui.item_master.QMessageBox.critical",
+        lambda *args: shown.append(args[1:]),
+    )
+
+    def fail(*_args, **_kwargs):
+        raise StorageError("disk is full")
+
+    monkeypatch.setattr(widget.db_manager, failing, fail)
+    if title == "Item Not Added":
+        widget.code_edit.setText("NEW01")
+        widget.name_edit.setText("New Item")
+        change = widget.add_item
+    else:
+        widget.items_table.selectRow(0)
+        widget.name_edit.setText("Changed Name")
+        change = widget.update_item
+        if title == "Item Not Deleted":
+            confirmations.always("Delete Item")
+            change = widget.delete_item
+    typed = widget._form_values()
+
+    change()
+
+    assert [title] == [box[0] for box in shown]
+    assert "disk is full" in shown[0][1]
+    assert widget._form_values() == typed
+    assert notes == []
+    widget._clean_form = widget._form_values()

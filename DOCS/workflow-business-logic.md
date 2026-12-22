@@ -51,7 +51,7 @@ database keep the `wage_*` names.
 
 #### Keyboard list workspace
 1. Opening management starts a fresh list with weight entry focused and available bars shown automatically. The first successful addition creates its automatic list number; opening an empty workspace writes nothing.
-2. Weight input is optional. A blank or whitespace-only field browses all available bars, ordered by weight and bar ID, in pages of 50. Type a weight prefix to filter (e.g. `40` matches `40.00`, `40.25`, and `402.50`) using the shared two-decimal display policy. Arrow keys choose a bar; Down at the last row loads more. Enter adds the selected bar, clears the input, and refreshes the remaining available bars. Clearing a filter restores all available bars. Blank Enter during loading does not queue an unseen addition.
+2. Weight input is optional. A blank or whitespace-only field browses all available bars, ordered by weight and bar ID. Type a weight prefix to filter (e.g. `40` matches `40.00`, `40.25`, and `402.50`) using the shared two-decimal display policy. Arrow keys choose a bar. Enter adds the selected bar, clears the input, and refreshes the remaining available bars. Clearing a filter restores all available bars. Blank Enter during loading does not queue an unseen addition.
 3. Every addition/removal saves atomically. Membership automatically reserves the bar for one active list. There is no separate assignment action. The internal `Assigned` value and existing history remain compatible.
 4. Tab dismisses suggestions and moves to the current list; arrow keys select a bar; Delete removes selected rows, releases the bars, and updates totals. Delete in a text input only edits text. Ctrl+F returns to weight entry and refreshes suggestions. Esc dismisses suggestions (including pending reads), then clears any weight without reopening suggestions, then closes the window. New lists and reopened active lists show available bars automatically; issued lists remain read-only.
 5. Ctrl+N starts another list. Ctrl+O and Ctrl+H open the same unified history window. F2 edits a note. Ctrl+G creates a separate optimal list. Alt+M opens preview, CSV export, clear/delete list, and help. F1 lists shortcuts.
@@ -352,24 +352,15 @@ only for the same persisted line in the same voucher; new lines require a catalo
 item. Removing a catalog code does not remove its estimate lines.
 
 
-### Paged lists and sorting
+### Lists and sorting
 
-Estimate History, bar History, the item catalog and bar-management tables sort
-**loaded rows** when a column header is clicked. Search and filters query the full
-database. Loading more continues the repository's stable voucher/date/ID order,
-then inserts the new rows into the selected display sort without changing the
-selected records. Sorting a partial list does not request a global database sort.
+Estimate History, Silver Bar History, the item catalog and the Silver Bars screen
+load every record that matches the filters at once, on a background thread. A
+click on a column heading of a sortable list therefore sorts all of them. Filters
+and search query the database again.
 
-The first page includes an exact count for that request. Subsequent asynchronous
-pages omit the count and display loaded-row counts; they do not reuse an old
-exact total after possible writes. Refresh/filter changes start a new page sequence.
-Each page is a current read; the whole sequence is not a frozen database snapshot.
-
-History and catalog displays retain at most 20,000 rows and mark when that display
-limit is reached. Filters can narrow results. This cap affects display only, not
-stored records or repository query limits. Keyboard bar management searches inventory
-in pages of 50 matches and displays saved lists in batches of 1,500 rows. Totals,
-export, and printing use the complete saved list snapshot, regardless of displayed rows.
+In Estimate History, vouchers that are not a plain number come after the numbered
+ones, whichever way the numbers are sorted. The list opens on the highest number.
 
 
 ### Entry commands and draft safeguards

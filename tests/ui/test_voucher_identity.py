@@ -8,6 +8,7 @@ import pytest
 from PySide6.QtWidgets import QDialog, QMessageBox
 
 from silverestimate.domain.estimate_models import EstimateLineCategory
+from silverestimate.persistence.errors import RefusedError
 from silverestimate.persistence.voucher_deletion_repository import (
     VoucherDeletionRepository,
 )
@@ -75,6 +76,25 @@ def test_a_new_entry_never_replaces_a_saved_estimate(
     else:
         assert _note(history_db, "6") == "Second"
         assert widget.open_voucher_no == "6"
+
+
+def test_an_entry_without_a_number_is_not_saved_under_the_one_to_open(
+    history_db, make_estimate_widget, confirmations, warnings
+):
+    widget = make_estimate_widget(history_db)
+    _enter(widget, "", note="Not number nine")
+    # As after a failed look for the next number, and then one typed to open it.
+    widget.set_voucher_number("")
+    widget.voucher_edit.setText("9")
+    confirmations.answer("Save")
+
+    widget.safe_load_estimate()
+
+    assert [title for title, _text in warnings] == ["Voucher Number Needed"]
+    assert not history_db.estimate_exists("9")
+    assert widget.voucher_edit.text() == ""
+    assert widget.note_edit.text() == "Not number nine"
+    assert widget.has_unsaved_changes()
 
 
 def test_saving_an_opened_estimate_again_does_not_ask(
@@ -163,9 +183,8 @@ def test_the_store_refuses_a_bar_that_belongs_to_another_estimate(
         for item in db.get_estimate_by_voucher("5")["items"]
         if item["is_silver_bar"]
     ]
-    result = db.save_estimate_atomic("6", "2026-09-05", 75, [], copied, {})
-    assert not result.success
-    assert "already in stock from estimate 5" in result.error_detail
+    with pytest.raises(RefusedError, match="already in stock from estimate 5"):
+        db.save_estimate_atomic("6", "2026-09-05", 75, [], copied, {})
     assert db.get_estimate_by_voucher("6") is None
 
 
@@ -213,7 +232,7 @@ def test_an_estimate_deleted_in_history_cannot_come_back_unnoticed(
         widget._set_unsaved(True)
 
     def delete_and_close(dialog):
-        assert history_db.delete_single_estimate("5")
+        history_db.delete_single_estimate("5")
         dialog.deleted_vouchers.add("5")
         return QDialog.DialogCode.Rejected
 
@@ -233,7 +252,7 @@ def test_saving_an_estimate_that_no_longer_exists_asks(
 ):
     widget = make_estimate_widget(history_db)
     _saved(widget, "5", bar=True)
-    assert history_db.delete_single_estimate("5")
+    history_db.delete_single_estimate("5")
     widget.note_edit.setText("Edited")
     confirmations.answer(choice)
     assert _save(widget) is (choice == "Save as New")
@@ -297,7 +316,7 @@ def test_an_old_recovery_copy_only_updates_the_estimate_it_was_made_from(
         assert _save(later)
         _saved(make_estimate_widget(history_db), "5", note="Unrelated", bar=True)
     elif since == "deleted":
-        assert history_db.delete_single_estimate("5")
+        history_db.delete_single_estimate("5")
     if since == "moved and reused":
         # Deleting the unrelated estimate 5 leaves the copy alone; rolled back.
         cursor = history_db.conn.execute("BEGIN")

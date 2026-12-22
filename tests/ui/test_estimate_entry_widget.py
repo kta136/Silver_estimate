@@ -12,7 +12,9 @@ from PySide6.QtWidgets import (
 )
 
 from silverestimate.domain.estimate_models import EstimateLineCategory
+from silverestimate.infrastructure.settings import SettingsKey, get_app_settings
 from silverestimate.persistence.database_manager import DatabaseManager
+from silverestimate.persistence.errors import StorageError
 from silverestimate.presenter.estimate_entry_presenter import LoadedEstimate, SaveItem
 from silverestimate.ui.application_theme import apply_light_application_theme
 from silverestimate.ui.estimate_entry_components.totals_panel import TotalsPanel
@@ -29,7 +31,12 @@ from silverestimate.ui.estimate_entry_logic import (
     COL_WAGE_AMT,
     COL_WAGE_RATE,
 )
+from silverestimate.ui.print_manager import PrintManager
 from tests.factories import regular_item, return_item, silver_bar_item
+from tests.print_support import column_of
+from tests.ui.test_history_safeguards import _draft, history_db
+
+__all__ = ["history_db"]
 
 
 def _set_row(widget, row, item):
@@ -418,6 +425,32 @@ def test_widget_save_and_reload(
     manager.close()
 
 
+@pytest.mark.parametrize("number_fails", [False, True])
+def test_after_a_save_the_last_message_is_what_the_user_needs(
+    history_db, make_estimate_widget, monkeypatch, number_fails
+):
+    widget = make_estimate_widget(history_db)
+    toasts = []
+    widget.main_window.show_toast = lambda message, **_: toasts.append(message)
+    widget.workflow_controller.print_estimate = lambda: None
+    _draft(widget)
+    if number_fails:
+
+        def fail():
+            raise StorageError("Could not find the next number")
+
+        monkeypatch.setattr(history_db, "generate_voucher_no", fail)
+
+    assert widget.workflow_controller.save_estimate()
+
+    assert "DRAFT" in toasts[0]
+    if number_fails:
+        assert toasts[-1] == "Could not find the next number"
+        assert widget.voucher_edit.text() == ""
+    else:
+        assert len(toasts) == 1
+
+
 @pytest.mark.parametrize("include_valid_row", [True, False])
 def test_invalid_save_keeps_draft_and_focuses_problem_row(
     make_estimate_widget, qt_app, fake_db, monkeypatch, include_valid_row
@@ -453,28 +486,19 @@ def test_invalid_save_keeps_draft_and_focuses_problem_row(
     )
 
 
-def test_print_estimate_uses_current_unsaved_state(
-    make_estimate_widget, qt_app, fake_db, monkeypatch
-):
-    widget = make_estimate_widget(fake_db)
-    captured = {}
+@pytest.fixture
+def previews(monkeypatch):
+    """Record what each preview would show, and the form behind it."""
+    shown = []
 
-    class _PrintManagerStub:
-        def __init__(self, db_manager, print_font=None):
-            captured["db_manager"] = db_manager
-            captured["print_font"] = print_font
+    def show(_manager, payload, host):
+        shown.append((payload, host.voucher_edit.text()))
 
-    monkeypatch.setattr(
-        "silverestimate.ui.print_manager.PrintManager",
-        _PrintManagerStub,
-    )
+    monkeypatch.setattr(PrintManager, "show_preview", show)
+    return shown
 
-    def _capture_start(*, print_manager, voucher_no, estimate_data):
-        captured["print_manager"] = print_manager
-        captured["voucher_no"] = voucher_no
-        captured["estimate_data"] = estimate_data
 
-    widget.workflow_controller._start_estimate_print_preview_build = _capture_start
+def _live_estimate(widget):
     widget.voucher_edit.setText("LIVE001")
     widget.date_edit.setDate(QDate(2026, 2, 14))
     widget.note_edit.setText("Unsaved note")
@@ -484,20 +508,73 @@ def test_print_estimate_uses_current_unsaved_state(
         regular_item(gross=10, poly=1, purity=92.5, wage_rate=10),
     )
 
+
+def test_print_estimate_uses_current_unsaved_state(
+    make_estimate_widget, qtbot, fake_db, previews
+):
+    widget = make_estimate_widget(fake_db)
+    _live_estimate(widget)
+
     widget.print_estimate()
+    qtbot.waitUntil(lambda: bool(previews))
 
-    header = captured["estimate_data"]["header"]
-    item = captured["estimate_data"]["items"][0]
+    report = previews[0][0].report
+    assert report.left == "Voucher: LIVE001"
+    assert report.note == "Unsaved note"
+    assert [section.title for section in report.sections] == ["REGULAR GOODS"]
+    assert column_of(report.sections[0], "Item Name")[0] == "Regular Item"
+    assert column_of(report.sections[0], "Net Wt (g)")[0] == "9"
 
-    assert captured["db_manager"] is fake_db
-    assert captured["voucher_no"] == "LIVE001"
-    assert header["voucher_no"] == "LIVE001"
-    assert header["date"] == "2026-02-14"
-    assert header["note"] == "Unsaved note"
-    assert item["item_code"] == "REG001"
-    assert item["item_name"] == "Regular Item"
-    assert item["is_return"] == 0
-    assert item["is_silver_bar"] == 0
+
+def test_the_preview_keeps_the_estimate_while_the_form_starts_anew(
+    make_estimate_widget, qtbot, fake_db, previews
+):
+    # Save opens the preview and then clears the form for the next estimate.
+    widget = make_estimate_widget(fake_db)
+    _live_estimate(widget)
+
+    widget.print_estimate()
+    widget.workflow_controller.clear_form(confirm=False)
+    assert previews == []
+    qtbot.waitUntil(lambda: bool(previews))
+
+    payload, voucher_behind = previews[0]
+    assert payload.report.left == "Voucher: LIVE001"
+    assert voucher_behind != "LIVE001"
+
+
+def test_asking_again_before_the_preview_opens_changes_nothing(
+    make_estimate_widget, qtbot, fake_db, previews, monkeypatch
+):
+    # Ctrl+P right after a save finds the form empty already.
+    monkeypatch.setattr(
+        QMessageBox, "warning", lambda *args: pytest.fail(f"Unexpected: {args[2]}")
+    )
+    widget = make_estimate_widget(fake_db)
+    _live_estimate(widget)
+
+    widget.print_estimate()
+    widget.workflow_controller.clear_form(confirm=False)
+    widget.print_estimate()
+    qtbot.waitUntil(lambda: bool(previews))
+    qtbot.wait(20)
+
+    assert [payload.report.left for payload, _voucher in previews] == [
+        "Voucher: LIVE001"
+    ]
+
+
+def test_no_preview_opens_once_the_screen_is_closing(
+    make_estimate_widget, qtbot, fake_db, previews
+):
+    widget = make_estimate_widget(fake_db)
+    _live_estimate(widget)
+
+    widget.print_estimate()
+    widget.stop_background_work()
+    qtbot.wait(20)
+
+    assert previews == []
 
 
 def test_populate_row_updates_code_cell(make_estimate_widget, qt_app, fake_db):
@@ -604,17 +681,14 @@ def test_apply_loaded_estimate_preserves_pieces(
 def test_totals_panel_stays_right_of_the_table(
     make_estimate_widget, qt_app, fake_db, settings_stub
 ):
-    from silverestimate.infrastructure.settings import get_app_settings
-
     # Older versions could move the panel; a saved choice no longer applies.
-    get_app_settings().setValue("ui/estimate_totals_position", "bottom")
+    get_app_settings().set("ui/estimate_totals_position", "bottom")
     widget = make_estimate_widget(fake_db)
     splitter = widget._content_splitter
 
     assert splitter.orientation() == Qt.Orientation.Horizontal
     assert splitter.widget(0) is widget.item_table.parentWidget()
     assert splitter.widget(1) is widget.totals_panel
-    assert not hasattr(widget.layout_controller, "apply_totals_position")
 
 
 @pytest.fixture(params=[False, True], ids=["default-theme", "application-theme"])
@@ -720,8 +794,8 @@ def test_totals_section_order_sync_and_persistence(
     widget.layout_controller._apply_totals_section_order(new_order, persist=True)
 
     assert widget.totals_panel.section_order() == expected_order
-    assert widget.layout_controller._settings().value(
-        "ui/estimate_totals_section_order", type=str
+    assert get_app_settings().get_text(
+        SettingsKey.UI_ESTIMATE_TOTALS_SECTION_ORDER
     ) == ",".join(expected_order)
 
     widget_loaded = make_estimate_widget(fake_db)

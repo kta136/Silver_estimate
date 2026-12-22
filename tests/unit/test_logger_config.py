@@ -48,7 +48,7 @@ def test_get_log_config_derives_the_switches_from_the_stored_level(
     settings_stub, monkeypatch, level, debug_mode, enable_info
 ):
     monkeypatch.delenv("SILVER_APP_DEBUG", raising=False)
-    get_app_settings().setValue("logging/level", level)
+    get_app_settings().set("logging/level", level)
 
     config = app_logger.get_log_config()
 

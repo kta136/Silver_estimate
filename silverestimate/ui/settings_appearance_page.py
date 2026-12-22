@@ -26,9 +26,8 @@ from PySide6.QtWidgets import (
 )
 
 from silverestimate.infrastructure.settings import (
+    ApplicationSettings,
     SettingsKey,
-    SettingsStore,
-    as_settings_store,
 )
 from silverestimate.services.settings_service import FontSettings
 
@@ -59,10 +58,9 @@ class AppearanceSettingsState:
 class AppearanceSettingsActions:
     """Narrow runtime callbacks used when appearance settings are applied."""
 
-    apply_print_font: Callable[[FontSettings], object]
-    apply_table_font_size: Callable[[int], object]
-    apply_breakdown_font_size: Callable[[int], object]
-    apply_final_calc_font_size: Callable[[int], object]
+    apply_table_font_size: Callable[[int], bool]
+    apply_breakdown_font_size: Callable[[int], bool]
+    apply_final_calc_font_size: Callable[[int], bool]
 
 
 class SettingsAppearanceController:
@@ -70,10 +68,10 @@ class SettingsAppearanceController:
 
     def __init__(
         self,
-        settings: SettingsStore,
+        settings: ApplicationSettings,
         actions: AppearanceSettingsActions,
     ) -> None:
-        self._settings = as_settings_store(settings)
+        self._settings = settings
         self._actions = actions
 
     def load_state(self) -> AppearanceSettingsState:
@@ -128,10 +126,6 @@ class SettingsAppearanceController:
 
     def apply_state(self, state: AppearanceSettingsState) -> None:
         self.validate_state(state)
-        self._require_accepted(
-            self._actions.apply_print_font(state.print_font),
-            "print font",
-        )
         self._require_accepted(
             self._actions.apply_table_font_size(state.table_font_size),
             "table font size",
@@ -209,8 +203,8 @@ class SettingsAppearanceController:
             )
 
     @staticmethod
-    def _require_accepted(result: object, label: str) -> None:
-        if result is False:
+    def _require_accepted(accepted: bool, label: str) -> None:
+        if not accepted:
             raise RuntimeError(f"Estimate view rejected {label}.")
 
 

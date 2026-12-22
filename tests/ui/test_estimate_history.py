@@ -4,8 +4,8 @@ import pytest
 from PySide6.QtCore import QItemSelectionModel, Qt
 from PySide6.QtWidgets import QFrame, QLabel, QScrollArea, QWidget
 
-from silverestimate.domain.pagination import Page
 from silverestimate.ui.estimate_history import EstimateHistoryDialog
+from silverestimate.ui.models import EstimateHistoryRow
 from silverestimate.ui.themed_controls import ThemedDateEdit
 
 
@@ -22,14 +22,8 @@ class _HistoryHarness:
 
 
 class _DialogDbStub:
-    temp_db_path = ":memory:"
-
     def get_first_estimate_date(self):
         return "2026-01-01"
-
-    def get_estimate_history_page(self, **kwargs):
-        del kwargs
-        return Page((), 0, None)
 
 
 def _build_harness():
@@ -40,7 +34,6 @@ def _build_harness():
     harness.open_button = _ButtonStub(enabled=False)
     harness.print_button = _ButtonStub(enabled=False)
     harness.delete_button = _ButtonStub(enabled=False)
-    harness.load_more_button = _ButtonStub(enabled=False)
     harness._loading = True
     harness.selected = [object()]
     harness.estimates_table = SimpleNamespace(
@@ -64,7 +57,6 @@ def test_loading_done_re_enables_buttons_and_row_actions_need_a_selection(
     EstimateHistoryDialog._loading_done(harness, 2)
 
     assert harness.search_button.enabled is True
-    assert harness.load_more_button.enabled is True
     assert harness.open_button.enabled is has_selection
     assert harness.print_button.enabled is has_selection
     assert harness.delete_button.enabled is has_selection
@@ -72,41 +64,37 @@ def test_loading_done_re_enables_buttons_and_row_actions_need_a_selection(
 
 def test_populate_table_uses_model_rows_and_selection_lookup(qtbot, monkeypatch):
     monkeypatch.setattr(EstimateHistoryDialog, "load_estimates", lambda self: None)
-    dialog = EstimateHistoryDialog(_DialogDbStub(), main_window_ref=None)
+    dialog = EstimateHistoryDialog(_DialogDbStub())
     qtbot.addWidget(dialog)
     try:
         dialog.show()
         qtbot.waitUntil(lambda: dialog.isVisible(), timeout=1000)
 
         dialog._populate_table(
-            Page(
-                (
-                    {
-                        "voucher_no": "V002",
-                        "date": "2026-03-02",
-                        "note": "Second note",
-                        "silver_rate": 95.5,
-                        "total_gross": 1.5,
-                        "total_net": 1.25,
-                        "total_fine": 1.25,
-                        "total_wage": 100.0,
-                        "last_balance_amount": 10.0,
-                    },
-                    {
-                        "voucher_no": "V001",
-                        "date": "2026-03-01",
-                        "note": "First note",
-                        "silver_rate": 90.0,
-                        "total_gross": 2.5,
-                        "total_net": 2.25,
-                        "total_fine": 2.0,
-                        "total_wage": 75.0,
-                        "last_balance_amount": 5.0,
-                    },
+            [
+                EstimateHistoryRow(
+                    voucher_no="V002",
+                    date="2026-03-02",
+                    note="Second note",
+                    silver_rate=95.5,
+                    total_gross=1.5,
+                    total_net=1.25,
+                    net_fine=1.25,
+                    net_wage=100.0,
+                    grand_total=229.375,
                 ),
-                2,
-                None,
-            ),
+                EstimateHistoryRow(
+                    voucher_no="V001",
+                    date="2026-03-01",
+                    note="First note",
+                    silver_rate=90.0,
+                    total_gross=2.5,
+                    total_net=2.25,
+                    net_fine=2.0,
+                    net_wage=75.0,
+                    grand_total=260.0,
+                ),
+            ]
         )
 
         assert dialog.estimates_model.rowCount() == 2
@@ -143,7 +131,7 @@ def test_populate_table_uses_model_rows_and_selection_lookup(qtbot, monkeypatch)
 
 def test_estimate_history_uses_compact_top_controls(qtbot, monkeypatch):
     monkeypatch.setattr(EstimateHistoryDialog, "load_estimates", lambda self: None)
-    dialog = EstimateHistoryDialog(_DialogDbStub(), main_window_ref=None)
+    dialog = EstimateHistoryDialog(_DialogDbStub())
     qtbot.addWidget(dialog)
     try:
         dialog.resize(1280, 800)
@@ -171,7 +159,7 @@ def test_estimate_history_uses_compact_top_controls(qtbot, monkeypatch):
 
 def test_filter_row_keeps_search_in_view_and_says_nothing_twice(qtbot, monkeypatch):
     monkeypatch.setattr(EstimateHistoryDialog, "load_estimates", lambda self: None)
-    dialog = EstimateHistoryDialog(_DialogDbStub(), main_window_ref=None)
+    dialog = EstimateHistoryDialog(_DialogDbStub())
     qtbot.addWidget(dialog)
     try:
         dialog.resize(1280, 700)
@@ -185,7 +173,7 @@ def test_filter_row_keeps_search_in_view_and_says_nothing_twice(qtbot, monkeypat
         assert dialog.search_button.isVisible()
 
         # An empty result is explained in the table, not a second time here.
-        dialog._update_results_summary(0)
+        dialog._update_results_summary()
         assert dialog.results_summary_label.text() == ""
         assert [
             button.text()
@@ -209,7 +197,7 @@ def test_details_panel_needs_no_scrollbar_at_the_size_it_opens_on_1366x768(
     # more, so it grew two scrollbars and cut off the voucher number, the
     # date and the amounts.
     monkeypatch.setattr(EstimateHistoryDialog, "load_estimates", lambda self: None)
-    dialog = EstimateHistoryDialog(_DialogDbStub(), main_window_ref=None)
+    dialog = EstimateHistoryDialog(_DialogDbStub())
     qtbot.addWidget(dialog)
     try:
         # 1280x664 is the size on a 1366x768 screen, 1216x624 the size on a
@@ -275,7 +263,7 @@ def test_history_opens_larger_on_big_screens_and_leaves_room_on_small_ones(
         lambda widget, **kwargs: asked.update(kwargs),
     )
 
-    dialog = EstimateHistoryDialog(_DialogDbStub(), main_window_ref=None)
+    dialog = EstimateHistoryDialog(_DialogDbStub())
     qtbot.addWidget(dialog)
 
     # Capped to the screen on a small one; this much where there is room.

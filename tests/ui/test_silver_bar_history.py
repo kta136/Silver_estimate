@@ -5,8 +5,12 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QDialog
 
 from silverestimate.domain.silver_bar_workspace import BarListSnapshot
-from silverestimate.ui.print_manager import PrintManager
-from silverestimate.ui.print_preview_output import PrintOutputOutcome, PrintOutputStatus
+from silverestimate.persistence.errors import RefusedError
+from silverestimate.ui.print_manager import (
+    PrintManager,
+    PrintOutputOutcome,
+    PrintOutputStatus,
+)
 from silverestimate.ui.silver_bar_history import SilverBarHistoryDialog
 from silverestimate.ui.silver_bar_management import SilverBarWidget
 from tests.silver_bar_workspace_support import seed_workspace_db
@@ -15,11 +19,11 @@ from tests.silver_bar_workspace_support import seed_workspace_db
 @pytest.fixture
 def history(qtbot, tmp_path, settings_stub):
     db = seed_workspace_db(tmp_path)
-    active = db.add_bars_to_list([1, 6], note="Morning active").unwrap()
-    issued = db.add_bars_to_list([2, 3], note="Evening dispatch").unwrap()
-    issued = db.issue_printed_list(issued.list_id, issued.signature).unwrap()
-    other = db.add_bars_to_list([4], note="Other dispatch").unwrap()
-    db.issue_printed_list(other.list_id, other.signature).unwrap()
+    active = db.add_bars_to_list([1, 6], note="Morning active")
+    issued = db.add_bars_to_list([2, 3], note="Evening dispatch")
+    issued = db.issue_printed_list(issued.list_id, issued.signature)
+    other = db.add_bars_to_list([4], note="Other dispatch")
+    db.issue_printed_list(other.list_id, other.signature)
     dialog = SilverBarHistoryDialog(db)
     qtbot.addWidget(dialog)
     dialog.show()
@@ -92,7 +96,7 @@ def test_issued_details_reprint_and_reopen_use_selected_identity(
         dialog.lists_table, Qt.Key.Key_P, Qt.KeyboardModifier.ControlModifier
     )
     qtbot.waitUntil(lambda: dialog.detail_status.text() == "List reprinted.")
-    assert captured[0].document.bars[1].purity == 125.5
+    assert captured[0].report.sections[0].rows[1][2] == "125.50"
     assert db.get_silver_bar_list_snapshot(issued.list_id).issued
     confirmations.answer("Reopen List")
     qtbot.keyClick(
@@ -147,16 +151,14 @@ def test_bars_status_names_and_link_to_issued_list(history, qtbot):
     assert dialog.status_combo.currentText() == "Issued"
 
 
-def test_details_totals_and_print_include_rows_after_visible_page(
-    history, qtbot, monkeypatch
-):
+def test_a_long_list_is_shown_totalled_and_printed_in_full(history, qtbot, monkeypatch):
     dialog, _, _, issued = history
     snapshot = BarListSnapshot(
         issued.details, tuple({**issued.bars[1], "bar_id": i} for i in range(1601))
     )
     dialog.pages.setCurrentIndex(1)
     dialog._details_ready(0, snapshot)
-    assert dialog.list_bars_model.rowCount() == 1500
+    assert dialog.list_bars_model.rowCount() == 1601
     assert "1601 bars" in dialog.list_totals_label.text()
     assert fixed_total(snapshot.fine_weight) in dialog.list_totals_label.text()
     captured = []
@@ -169,9 +171,24 @@ def test_details_totals_and_print_include_rows_after_visible_page(
     )
     dialog.print_list()
     qtbot.waitUntil(lambda: len(captured) == 1)
-    assert len(captured[0].document.bars) == 1601
-    dialog.load_more_details()
-    assert dialog.list_bars_model.rowCount() == 1601
+    assert len(captured[0].report.sections[0].rows) == 1601
+
+
+def test_every_bar_is_listed_and_sorted(history, qtbot):
+    dialog, db, _, _ = history
+    db.conn.executemany(
+        "INSERT INTO silver_bars"
+        "(estimate_voucher_no, weight, purity, fine_weight, status, date_added) "
+        "VALUES ('1', ?, 99, 1, 'In Stock', '2026-01-01')",
+        [(1000 + number,) for number in range(1200)],
+    )
+    db.conn.commit()
+    dialog.view_combo.setCurrentIndex(1)
+    qtbot.waitUntil(lambda: dialog.bars_model.rowCount() == 1207)
+    assert dialog.status_label.text().startswith("1207 bars · ")
+
+    dialog.bars_table.sortByColumn(2, Qt.SortOrder.DescendingOrder)
+    assert dialog.bars_model.row_payload(0)["weight"] == 2199
 
 
 def fixed_total(value):
@@ -388,13 +405,16 @@ def test_a_failed_reopen_says_why(history, qtbot, confirmations):
     dialog, db, _, issued = history
     open_issued(qtbot, dialog, issued)
     # Reopened elsewhere in the meantime.
-    assert db.reactivate_silver_bar_list(issued.list_id).succeeded
-    reason = db.reactivate_silver_bar_list(issued.list_id).failure.message
+    db.reactivate_silver_bar_list(issued.list_id)
+    with pytest.raises(RefusedError) as refused:
+        db.reactivate_silver_bar_list(issued.list_id)
     confirmations.answer("Reopen List")
 
     dialog.reactivate_list()
 
-    assert reason in dialog.detail_status.text() + dialog.status_label.text()
+    assert str(refused.value) in (
+        dialog.detail_status.text() + dialog.status_label.text()
+    )
     assert dialog.selected_list_id is None
 
 

@@ -65,7 +65,6 @@ class DatabaseMaintenanceJob:
         worker.key = original.key
         worker.database_salt = original.database_salt
         worker.open_status = original.open_status
-        worker._item_cache_controller = original._item_cache_controller
         worker._broker = SqlCipherConnectionBroker(
             worker.database_path,
             worker.key,
@@ -106,7 +105,6 @@ class DatabaseMaintenanceJob:
             if worker is not None:
                 original.key = worker.key
                 original.database_salt = worker.database_salt
-                original.last_error = worker.last_error
                 self._broker.replace_key(worker.key, database_salt=worker.database_salt)
             try:
                 original.conn, original.driver_identity = self._broker.open_writer()

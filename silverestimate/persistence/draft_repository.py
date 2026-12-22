@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import Callable
 
 from silverestimate.persistence.database_driver import Connection, Cursor
+from silverestimate.persistence.errors import StorageError
 
 MAX_DRAFT_BYTES = 8 * 1024 * 1024
 
@@ -54,7 +55,7 @@ class DraftRepository:
         """Return the copy to offer: the last entry's, else the newest kept one."""
         conn = self._connection()
         if conn is None or self._maintenance():
-            raise RuntimeError("Draft recovery storage is unavailable")
+            raise StorageError("Draft recovery storage is unavailable")
         row = conn.execute(
             "SELECT token,voucher_no,payload,updated_utc FROM ("
             "SELECT 0 AS kept,token,voucher_no,payload,updated_utc FROM estimate_draft "
@@ -74,7 +75,7 @@ class DraftRepository:
         """
         conn = self._connection()
         if conn is None or self._maintenance():
-            return None
+            raise StorageError("Draft recovery storage is unavailable")
         return saved_estimate_mark(conn, voucher_no)
 
     def write(

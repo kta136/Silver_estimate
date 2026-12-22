@@ -23,13 +23,13 @@ from PySide6.QtWidgets import (
 
 from silverestimate.domain.estimate_totals import calculate_grand_total
 from silverestimate.domain.numeric_policy import WEIGHT_PLACES, fixed_decimal
-from silverestimate.domain.pagination import EstimateHistoryCursor, Page
 from silverestimate.infrastructure.latest_request_runner import (
     LatestRequestRunner,
+    RequestCancelledError,
 )
-from silverestimate.infrastructure.paged_load_state import PagedLoadState
 from silverestimate.infrastructure.sqlite_worker import cancellable_sqlite_connection
-from silverestimate.persistence.estimates_repository import fetch_estimate_history_page
+from silverestimate.persistence.errors import StorageError
+from silverestimate.persistence.estimates_repository import fetch_estimate_history
 from silverestimate.ui.display_formatting import (
     count_label,
     format_display_date,
@@ -48,7 +48,6 @@ from silverestimate.ui.toolbar_overflow import ToolbarOverflow
 
 from .icons import get_icon
 from .message_dialogs import with_details
-from .preview_build_worker import PreviewBuildController
 from .print_manager import PrintManager
 from .shared_screen_theme import build_management_screen_stylesheet
 from .themed_controls import ThemedDateEdit
@@ -64,58 +63,73 @@ class _HistoryLoadRequest:
     date_from: str | None
     date_to: str | None
     voucher_search: str
-    cursor: EstimateHistoryCursor | None
-    append: bool
 
 
-def _load_history_page(
-    request: _HistoryLoadRequest,
-    cancel_event: threading.Event,
-) -> tuple[_HistoryLoadRequest, Page[dict[str, Any], EstimateHistoryCursor]]:
+def _load_history(
+    request: _HistoryLoadRequest, cancel_event: threading.Event
+) -> list[EstimateHistoryRow]:
     with cancellable_sqlite_connection(
         request.connection_factory, cancel_event
     ) as connection:
-        connection.execute("BEGIN")
-        page = fetch_estimate_history_page(
+        headers = fetch_estimate_history(
             connection.cursor(),
             date_from=request.date_from,
             date_to=request.date_to,
             voucher_search=request.voucher_search,
-            page_cursor=request.cursor,
-            include_total=not request.append,
-            limit=500,
         )
-    return request, page
+    rows = []
+    for header in headers:
+        # Working out the totals of a long history takes longer than reading it.
+        if cancel_event.is_set():
+            raise RequestCancelledError
+        rows.append(_history_row(header))
+    return rows
+
+
+def _history_row(header: dict[str, Any]) -> EstimateHistoryRow:
+    silver_rate = float(header["silver_rate"] or 0.0)
+    net_fine = float(header["total_fine"] or 0.0)
+    net_wage = float(header["total_wage"] or 0.0)
+    return EstimateHistoryRow(
+        voucher_no=str(header["voucher_no"] or ""),
+        date=str(header["date"] or ""),
+        note=str(header["note"] or ""),
+        silver_rate=silver_rate,
+        total_gross=float(header["total_gross"] or 0.0),
+        total_net=float(header["total_net"] or 0.0),
+        net_fine=net_fine,
+        net_wage=net_wage,
+        grand_total=calculate_grand_total(
+            net_fine=net_fine,
+            net_wage=net_wage,
+            silver_rate=silver_rate,
+            last_balance_silver=float(header["last_balance_silver"] or 0.0),
+            last_balance_amount=float(header["last_balance_amount"] or 0.0),
+        ),
+    )
 
 
 class EstimateHistoryDialog(QDialog):
     """Dialog for browsing and selecting past estimates."""
 
-    # Accept db_manager, an explicit main_window_ref, and the standard parent
-    def __init__(self, db_manager, main_window_ref, parent=None):
+    def __init__(self, db_manager, parent=None):
         super().__init__(parent)  # Use standard parent for QDialog
         self.db_manager = db_manager
         self.logger = logging.getLogger(__name__)
-        self.main_window = main_window_ref  # Store the explicit reference to MainWindow
         self.selected_voucher = None
         # Vouchers deleted here, for the screen that opened this window.
         self.deleted_vouchers: set[str] = set()
         self._all_dates = True
         self._voucher_to_reselect: str | None = None
         self._closing = False
-        self._history_page_state = PagedLoadState[
-            dict[str, Any],
-            EstimateHistoryCursor,
-        ]()
         self._load_runner = LatestRequestRunner(
-            _load_history_page,
+            _load_history,
             self,
             name="estimate-history-loader",
         )
         self._load_runner.result.connect(self._handle_load_result)
         self._load_runner.failed.connect(self._handle_load_error)
         self._load_runner.settled.connect(self._loading_done)
-        self._preview_builder = PreviewBuildController(self)
         self.init_ui()
         self.load_estimates()
 
@@ -321,9 +335,6 @@ class EstimateHistoryDialog(QDialog):
             QAbstractItemView.SelectionMode.SingleSelection
         )
         self.estimates_table.setSortingEnabled(True)
-        self.estimates_table.horizontalHeader().setToolTip(
-            "Sort loaded rows only. Filters search all records. Up to 20,000 rows are displayed; narrow filters to see more."
-        )
         self.estimates_table.setAlternatingRowColors(True)
         self.estimates_table.setShowGrid(False)
         self.estimates_table.setWordWrap(False)
@@ -388,15 +399,6 @@ class EstimateHistoryDialog(QDialog):
 
         button_layout.addStretch(1)
 
-        self.load_more_button = QPushButton("Load More")
-        self.load_more_button.setObjectName("HistorySecondaryButton")
-        self.load_more_button.setVisible(False)
-        self.load_more_button.clicked.connect(lambda: self.load_estimates(append=True))
-        button_layout.addWidget(self.load_more_button)
-        self.paging_scope_label = QLabel("")
-        self.paging_scope_label.setObjectName("HistorySubtitleLabel")
-        button_layout.addWidget(self.paging_scope_label)
-
         self.close_button = QPushButton("Close")
         self.close_button.setObjectName("HistorySecondaryButton")
         self.close_button.setIcon(get_icon("close", widget=self))
@@ -460,12 +462,12 @@ class EstimateHistoryDialog(QDialog):
         self._all_dates = True
         self.load_estimates()
 
-    def _show_latest_date(self, rows: list[dict[str, Any]]) -> None:
+    def _show_latest_date(self, rows: list[EstimateHistoryRow]) -> None:
         """Let the To date cover every estimate shown, also those dated ahead."""
         latest = max(
             (
-                QDate.fromString(str(row.get("date") or "")[:10], "yyyy-MM-dd")
-                for row in rows
+                QDate.fromString(date, "yyyy-MM-dd")
+                for date in {row.date[:10] for row in rows}
             ),
             default=QDate(),
         )
@@ -475,11 +477,8 @@ class EstimateHistoryDialog(QDialog):
     def _resolve_first_estimate_date(self):
         """Resolve the earliest estimate date, falling back to today."""
         today = QDate.currentDate()
-        getter = getattr(self.db_manager, "get_first_estimate_date", None)
-        if not callable(getter):
-            return today
         try:
-            first_date_str = getter()
+            first_date_str = self.db_manager.get_first_estimate_date()
             if not first_date_str:
                 return today
             parsed = QDate.fromString(str(first_date_str), "yyyy-MM-dd")
@@ -487,85 +486,31 @@ class EstimateHistoryDialog(QDialog):
         except Exception:
             return today
 
-    def load_estimates(self, *, append: bool = False):
-        """Load estimates based on search criteria (runs queries in a background thread)."""
+    def load_estimates(self):
+        """Load every estimate that matches the filters, in the background."""
         if self._closing:
             return
-        if not append:
-            # The rows are cleared now and arrive later, so remember the choice.
-            self._voucher_to_reselect = (
-                self.get_selected_voucher() or self._voucher_to_reselect
-            )
-            self._history_page_state.reset()
-            self.estimates_model.set_rows([])
-            self.load_more_button.setVisible(False)
-        elif not self._history_page_state.has_more:
-            return
+        # The rows are cleared now and arrive later, so remember the choice.
+        self._voucher_to_reselect = (
+            self.get_selected_voucher() or self._voucher_to_reselect
+        )
+        self.estimates_model.set_rows([])
         self.results_summary_label.setText("Loading estimates...")
         self._loading = True
-
-        # Start threaded load and return early to keep UI responsive
-        try:
-            self.search_button.setEnabled(False)
-            if hasattr(self, "open_button"):
-                self.open_button.setEnabled(False)
-            if hasattr(self, "print_button"):
-                self.print_button.setEnabled(False)
-            if hasattr(self, "delete_button"):
-                self.delete_button.setEnabled(False)
-            self.load_more_button.setEnabled(False)
-        except Exception as exc:
-            self.logger.debug("Failed to disable history action buttons: %s", exc)
-
-        connection_factory = getattr(self.db_manager, "open_read_connection", None)
-        if not callable(connection_factory):
-            try:
-                rows = self._load_estimates_sync()
-                self._populate_table(rows, append=append)
-            except Exception as exc:
-                self._handle_load_error(0, exc)
-            finally:
-                self._loading_done(0)
-            return
-
-        request = _HistoryLoadRequest(
-            connection_factory,
-            *self._date_limits(),
-            self.voucher_search.text().strip(),
-            self._history_page_state.cursor,
-            append,
-        )
-        self._load_runner.submit(request)
-
-    def _load_estimates_sync(
-        self,
-    ) -> Page[dict[str, Any], EstimateHistoryCursor]:
-        getter = getattr(self.db_manager, "get_estimate_history_page", None)
-        date_from, date_to = self._date_limits()
-        if callable(getter):
-            return cast(
-                Page[dict[str, Any], EstimateHistoryCursor],
-                getter(
-                    date_from=date_from,
-                    date_to=date_to,
-                    voucher_search=self.voucher_search.text().strip(),
-                    cursor=self._history_page_state.cursor,
-                    limit=500,
-                ),
+        self.search_button.setEnabled(False)
+        self._sync_action_buttons()
+        self._load_runner.submit(
+            _HistoryLoadRequest(
+                self.db_manager.open_read_connection,
+                *self._date_limits(),
+                self.voucher_search.text().strip(),
             )
-        raise RuntimeError("Estimate history rows are unavailable.")
+        )
 
-    def _handle_load_result(self, _generation: int, value: object) -> None:
+    def _handle_load_result(self, _generation: int, rows: object) -> None:
         if self._closing or _generation != self._load_runner.generation:
             return
-        request, page = cast(
-            tuple[
-                _HistoryLoadRequest,
-                Page[dict[str, Any], EstimateHistoryCursor],
-            ],
-            value,
-        )
-        self._populate_table(page, append=request.append)
+        self._populate_table(cast(list[EstimateHistoryRow], rows))
 
     def _handle_load_error(self, _generation: int, error: object) -> None:
         if self._closing or _generation != self._load_runner.generation:
@@ -576,60 +521,16 @@ class EstimateHistoryDialog(QDialog):
             with_details("The saved estimates could not be loaded.", error),
         )
 
-    def _populate_table(
-        self,
-        page: Page[dict[str, Any], EstimateHistoryCursor],
-        *,
-        append: bool = False,
-    ) -> None:
-        self._history_page_state.apply(page, append=append)
-        history_rows = self._history_page_state.last_page_rows
+    def _populate_table(self, rows: list[EstimateHistoryRow]) -> None:
         if self._all_dates:
-            self._show_latest_date(history_rows)
+            self._show_latest_date(rows)
         table = self.estimates_table
         table.setUpdatesEnabled(False)
         table.blockSignals(True)
         try:
-            rows = []
-            for history_row in history_rows:
-                vno = str(history_row.get("voucher_no", "") or "")
-                total_gross = float(history_row.get("total_gross", 0.0) or 0.0)
-                total_net = float(history_row.get("total_net", 0.0) or 0.0)
-                net_fine = float(history_row.get("total_fine", 0.0) or 0.0)
-                net_wage = float(history_row.get("total_wage", 0.0) or 0.0)
-                silver_rate = float(history_row.get("silver_rate", 0.0) or 0.0)
-                last_balance_amount = float(
-                    history_row.get("last_balance_amount", 0.0) or 0.0
-                )
-                last_balance_silver = float(
-                    history_row.get("last_balance_silver", 0.0) or 0.0
-                )
-                rows.append(
-                    EstimateHistoryRow(
-                        voucher_no=vno,
-                        date=str(history_row.get("date", "") or ""),
-                        note=str(history_row.get("note", "") or ""),
-                        silver_rate=silver_rate,
-                        total_gross=total_gross,
-                        total_net=total_net,
-                        net_fine=net_fine,
-                        net_wage=net_wage,
-                        grand_total=calculate_grand_total(
-                            net_fine=net_fine,
-                            net_wage=net_wage,
-                            silver_rate=silver_rate,
-                            last_balance_silver=last_balance_silver,
-                            last_balance_amount=last_balance_amount,
-                        ),
-                    )
-                )
-            if append:
-                self.estimates_model.append_rows(rows)
-            else:
-                self.estimates_model.set_rows(rows)
+            self.estimates_model.set_rows(rows)
             self._update_results_summary()
-            self.load_more_button.setVisible(self._history_page_state.has_more)
-            if not append and rows:
+            if rows:
                 selected_row = next(
                     (
                         row
@@ -642,7 +543,7 @@ class EstimateHistoryDialog(QDialog):
                 self._voucher_to_reselect = None
                 table.selectRow(selected_row)
                 table.scrollTo(self.estimates_model.index(selected_row, 0))
-            elif not append:
+            else:
                 table.clearSelection()
             self._update_selected_details()
         finally:
@@ -657,27 +558,15 @@ class EstimateHistoryDialog(QDialog):
             self.search_button.setEnabled(True)
             self._loading = False
             self._sync_action_buttons()
-            self.load_more_button.setEnabled(True)
         except Exception as exc:
             self.logger.debug("Failed to re-enable history action buttons: %s", exc)
 
-    def _update_results_summary(self, row_count: int | None = None) -> None:
-        loaded = (
-            self.estimates_model.rowCount() if row_count is None else int(row_count)
-        )
-        total = self._history_page_state.total
-        if loaded <= 0:
-            # The empty table already says nothing matched.
-            text = ""
-        elif total is None:
-            text = f"{loaded} estimates loaded"
-        elif loaded >= total:
-            text = count_label(total, "estimate")
-        else:
-            text = f"{loaded} of {total} estimates"
-
-        if text:
-            text += (
+    def _update_results_summary(self) -> None:
+        count = self.estimates_model.rowCount()
+        # The empty table already says nothing matched.
+        text = ""
+        if count:
+            text = count_label(count, "estimate") + (
                 " matching the voucher search"
                 if self.voucher_search.text().strip()
                 else " in these dates"
@@ -685,16 +574,7 @@ class EstimateHistoryDialog(QDialog):
         self.results_summary_label.setText(text)
         text_width = self.results_summary_label.fontMetrics().horizontalAdvance(text)
         self.results_summary_label.setMinimumWidth(max(150, text_width + 24))
-        # Sorting only reorders what is on screen, which matters only
-        # while part of the result is still unloaded.
-        scope = ""
-        if self._history_page_state.limit_reached:
-            scope = "Display limit reached. Narrow the dates or search."
-        elif total is not None and 0 < loaded < total:
-            scope = "Sorting covers the rows shown. Load more to include the rest."
-        self.paging_scope_label.setText(scope)
-        self.paging_scope_label.setVisible(bool(scope))
-        self._update_bottom_status(loaded)
+        self._update_bottom_status()
 
     def _update_selected_details(self) -> None:
         strip = getattr(self, "selected_details_strip", None)
@@ -730,14 +610,13 @@ class EstimateHistoryDialog(QDialog):
         )
         self._update_bottom_status()
 
-    def _update_bottom_status(self, row_count: int | None = None) -> None:
+    def _update_bottom_status(self) -> None:
         strip = getattr(self, "bottom_status_strip", None)
         if strip is None:
             return
-        total = self.estimates_model.rowCount() if row_count is None else int(row_count)
         selection_model = self.estimates_table.selectionModel()
         selected = len(selection_model.selectedRows()) if selection_model else 0
-        strip.set_left_items([f"Rows: {total}"])
+        strip.set_left_items([f"Rows: {self.estimates_model.rowCount()}"])
         strip.set_right_items([f"{selected} row selected"])
 
     def _sync_action_buttons(self) -> None:
@@ -779,7 +658,6 @@ class EstimateHistoryDialog(QDialog):
             return
         self._closing = True
         self._cancel_active_loads()
-        self._preview_builder.shutdown()
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
@@ -833,39 +711,28 @@ class EstimateHistoryDialog(QDialog):
             )
             return
 
-        # --- Get the print font from the explicitly stored main window reference ---
-        print_font_setting = None
-        if self.main_window and hasattr(self.main_window, "print_font"):
-            print_font_setting = self.main_window.print_font
-        # ---------------------------------------------------------
-
-        estimate_data = self.db_manager.get_estimate_by_voucher(voucher_no)
+        try:
+            estimate_data = self.db_manager.get_estimate_by_voucher(voucher_no)
+        except StorageError as exc:
+            QMessageBox.warning(
+                self,
+                "Print Error",
+                with_details(f"Estimate {voucher_no} could not be loaded.", exc),
+            )
+            return
         if not estimate_data:
             QMessageBox.warning(
                 self, "Print Error", f"Estimate {voucher_no} could not be loaded."
             )
             return
 
-        print_manager = PrintManager(self.db_manager, print_font=print_font_setting)
-        self._start_print_preview_build(
-            print_manager=print_manager,
-            build_preview=lambda: print_manager.build_estimate_preview_payload(
-                voucher_no,
-                estimate_data=estimate_data,
-            ),
-        )
-
-    def _start_print_preview_build(self, *, print_manager, build_preview) -> None:
-        if self._closing:
+        manager = PrintManager()
+        try:
+            payload = manager.estimate_payload(estimate_data)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Print Error", str(exc))
             return
-        self._preview_builder.start(
-            build_preview,
-            on_ready=lambda payload: print_manager.show_preview(
-                payload, parent_widget=self
-            ),
-            on_error=lambda message: QMessageBox.warning(self, "Print Error", message),
-            empty_message="Failed to prepare the selected estimate for preview.",
-        )
+        manager.show_preview(payload, self)
 
     def delete_selected_estimate(self):
         """Handle deletion of the selected estimate."""
@@ -878,24 +745,14 @@ class EstimateHistoryDialog(QDialog):
 
         if confirm_estimate_deletion(self, voucher_no, self._selected_summary()):
             try:
-                success = self.db_manager.delete_single_estimate(voucher_no)
-                if success:
-                    self.deleted_vouchers.add(voucher_no)
-                    # The estimate leaving the list is the confirmation.
-                    self.load_estimates()
-                else:
-                    QMessageBox.warning(
-                        self,
-                        "Estimate Not Deleted",
-                        with_details(
-                            f"Estimate {voucher_no} could not be deleted. "
-                            "It may already have been removed.",
-                            getattr(self.db_manager, "last_error", None),
-                        ),
-                    )
-            except Exception as e:
-                QMessageBox.critical(
+                self.db_manager.delete_single_estimate(voucher_no)
+            except StorageError as exc:
+                QMessageBox.warning(
                     self,
                     "Estimate Not Deleted",
-                    with_details(f"Estimate {voucher_no} could not be deleted.", e),
+                    with_details(f"Estimate {voucher_no} could not be deleted.", exc),
                 )
+                return
+            self.deleted_vouchers.add(voucher_no)
+            # The estimate leaving the list is the confirmation.
+            self.load_estimates()

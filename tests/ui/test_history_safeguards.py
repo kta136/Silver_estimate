@@ -42,7 +42,7 @@ def history_db(tmp_path):
         str(tmp_path / "history.db"), "test-pass", device_secret=b"H" * 32
     )
     for code in ("REG", "RET", "BAR"):
-        assert db.add_item(code, code, 90, "WT", 10)
+        db.add_item(code, code, 90, "WT", 10)
     yield db
     db.close()
 
@@ -115,13 +115,13 @@ def test_saved_entry_and_history_totals_include_both_balances(
     )
     assert outcome.success
     expected = ((6 + balance_silver) * rate if rate > 0 else 0) + 80 + balance_amount
-    dialog = EstimateHistoryDialog(history_db, None)
+    dialog = EstimateHistoryDialog(history_db)
     try:
         qtbot.waitUntil(lambda: dialog.estimates_model.rowCount() == 1)
         row = dialog.estimates_model.row_payload(0)
         assert row.grand_total == pytest.approx(expected)
         assert (
-            history_db.get_estimate_history_page().items[0]["last_balance_silver"]
+            history_db.get_estimate_by_voucher("1")["header"]["last_balance_silver"]
             == balance_silver
         )
         loaded = widget.presenter.load_estimate("1")
@@ -145,9 +145,9 @@ def test_history_choice_preserves_or_saves_draft_before_replacing(
         row = widget.item_table.get_all_rows()[0]
         widget.item_table.replace_all_rows([replace(row, poly=20)])
     before = widget.item_table.get_all_rows()
-    assert history_db.save_estimate_atomic(
+    history_db.save_estimate_atomic(
         "TARGET", "2026-09-05", 75, [], [], {"note": "Target"}
-    ).success
+    )
     monkeypatch.setattr(
         EstimateHistoryDialog,
         "exec",
@@ -192,7 +192,7 @@ def test_fifty_history_cycles_release_dialogs_and_workers(
     qtbot, history_db, make_estimate_widget, completion
 ):
     widget = make_estimate_widget(history_db)
-    assert history_db.save_estimate_atomic("1", "2026-09-05", 75, [], [], {}).success
+    history_db.save_estimate_atomic("1", "2026-09-05", 75, [], [], {})
     seen = []
     timed_out = []
     deadline = 0.0
@@ -221,54 +221,34 @@ def test_fifty_history_cycles_release_dialogs_and_workers(
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
             assert not widget.findChildren(EstimateHistoryDialog)
             assert not any(
-                thread.name in {"estimate-history-loader", "print-preview-builder"}
+                thread.name == "estimate-history-loader"
                 for thread in threading.enumerate()
             )
     finally:
         for dialog in seen:
             if isValid(dialog):
                 dialog._load_runner.shutdown()
-                if dialog._preview_builder._runner is not None:
-                    dialog._preview_builder._runner.shutdown()
                 dialog.close()
                 dialog.deleteLater()
-
-
-def test_history_preview_worker_starts_only_when_print_is_requested(qtbot, history_db):
-    dialog = EstimateHistoryDialog(history_db, None)
-    try:
-        assert dialog._preview_builder._runner is None
-    finally:
-        dialog.close()
-        dialog.deleteLater()
 
 
 @pytest.mark.parametrize("action", ["open", "print", "delete"])
 def test_sort_then_action_uses_the_originally_selected_voucher(
     qtbot, history_db, monkeypatch, action
 ):
-    from types import SimpleNamespace
-
     from silverestimate.ui import estimate_history as history_module
 
     for voucher in ("1", "2", "10"):
-        assert history_db.save_estimate_atomic(
+        history_db.save_estimate_atomic(
             voucher, "2026-09-05", 75, [], [], {"note": voucher}
-        ).success
-    dialog = EstimateHistoryDialog(history_db, None)
+        )
+    dialog = EstimateHistoryDialog(history_db)
     monkeypatch.setattr(history_module, "confirm_estimate_deletion", lambda *_: True)
-    printed = []
+    shown = []
     monkeypatch.setattr(
-        history_module,
-        "PrintManager",
-        lambda *args, **kwargs: SimpleNamespace(
-            build_estimate_preview_payload=lambda voucher, **kwargs: printed.append(
-                voucher
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        dialog, "_start_print_preview_build", lambda **kwargs: kwargs["build_preview"]()
+        history_module.PrintManager,
+        "show_preview",
+        lambda _self, payload, parent: shown.append((payload.report.left, parent)),
     )
     monkeypatch.setattr(
         QMessageBox, "warning", lambda *args: QMessageBox.StandardButton.Yes
@@ -289,7 +269,7 @@ def test_sort_then_action_uses_the_originally_selected_voucher(
             assert dialog.selected_voucher == "2"
         elif action == "print":
             dialog.print_estimate()
-            assert printed == ["2"]
+            assert shown == [("Voucher: 2", dialog)]
         else:
             dialog.delete_selected_estimate()
             assert history_db.get_estimate_by_voucher("2") is None
@@ -300,23 +280,77 @@ def test_sort_then_action_uses_the_originally_selected_voucher(
         dialog.deleteLater()
 
 
-def test_appending_history_page_preserves_selected_voucher(qtbot, history_db):
-    from silverestimate.domain.pagination import Page
-
-    dialog = EstimateHistoryDialog(history_db, None)
+def test_a_long_history_is_listed_and_sorted_in_full(qtbot, history_db):
+    history_db.conn.executemany(
+        "INSERT INTO estimates"
+        "(voucher_no, voucher_no_int, date, silver_rate, total_fine) "
+        "VALUES (?, ?, '2026-09-05', 100, ?)",
+        [(str(number), number, 1000 - number) for number in range(1, 701)],
+    )
+    history_db.conn.commit()
+    dialog = EstimateHistoryDialog(history_db)
     try:
-        qtbot.waitUntil(lambda: dialog.search_button.isEnabled())
-        dialog._populate_table(
-            Page(({"voucher_no": "2"}, {"voucher_no": "1"}), 3, None)
-        )
-        model = dialog.estimates_model
-        row = next(i for i in range(2) if model.row_payload(i).voucher_no == "1")
-        dialog.estimates_table.selectRow(row)
-        dialog._populate_table(Page(({"voucher_no": "10"},), 3, None), append=True)
-        assert dialog.get_selected_voucher() == "1"
+        qtbot.waitUntil(lambda: dialog.estimates_model.rowCount() == 700)
+        assert dialog.results_summary_label.text() == "700 estimates in these dates"
+        assert dialog.get_selected_voucher() == "700"
+
+        # Voucher 1 comes last, and sorting by grand total still finds it.
+        dialog.estimates_table.sortByColumn(8, Qt.SortOrder.DescendingOrder)
+        first = dialog.estimates_model.row_payload(0)
+        assert (first.voucher_no, first.grand_total) == ("1", 99900.0)
+        assert dialog.get_selected_voucher() == "700"
+
+        # A reload keeps the choice, however far down the list it is.
+        dialog.load_estimates()
+        assert dialog.estimates_model.rowCount() == 0
+        qtbot.waitUntil(lambda: dialog.estimates_model.rowCount() == 700)
+        assert dialog.get_selected_voucher() == "700"
+        assert dialog.estimates_table.currentIndex().row() == 699
     finally:
         dialog.close()
         dialog.deleteLater()
+
+
+def test_history_opens_on_the_highest_number_with_other_vouchers_last(
+    qtbot, history_db
+):
+    for voucher in ("2", "A1", "10", "1_000", "02"):
+        history_db.save_estimate_atomic(voucher, "2026-09-05", 75, [], [], {})
+    dialog = EstimateHistoryDialog(history_db)
+    try:
+        qtbot.waitUntil(lambda: dialog.estimates_model.rowCount() == 5)
+        model = dialog.estimates_model
+        shown = [model.row_payload(row).voucher_no for row in range(5)]
+        assert shown == ["10", "2", "02", "A1", "1_000"]
+        assert dialog.get_selected_voucher() == "10"
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def test_leaving_history_stops_working_out_totals(history_db, monkeypatch):
+    from silverestimate.infrastructure.latest_request_runner import (
+        RequestCancelledError,
+    )
+    from silverestimate.ui import estimate_history as history_module
+
+    for voucher in ("1", "2", "3"):
+        history_db.save_estimate_atomic(voucher, "2026-09-05", 75, [], [], {})
+    cancelled = threading.Event()
+    worked_out = []
+
+    def leave_after_one(**values):
+        worked_out.append(values)
+        cancelled.set()
+        return 0.0
+
+    monkeypatch.setattr(history_module, "calculate_grand_total", leave_after_one)
+    request = history_module._HistoryLoadRequest(
+        history_db.open_read_connection, None, None, ""
+    )
+    with pytest.raises(RequestCancelledError):
+        history_module._load_history(request, cancelled)
+    assert len(worked_out) == 1
 
 
 def test_closing_during_history_query_releases_reader_and_worker(
@@ -342,13 +376,13 @@ def test_closing_during_history_query_releases_reader_and_worker(
         finally:
             closed.set()
 
-    monkeypatch.setattr(history_module, "_load_history_page", slow_query)
+    monkeypatch.setattr(history_module, "_load_history", slow_query)
     messages = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: messages.append(args))
     for _ in range(50):
         started.clear()
         closed.clear()
-        dialog = EstimateHistoryDialog(history_db, None)
+        dialog = EstimateHistoryDialog(history_db)
         try:
             assert started.wait(2)
             dialog.reject()
@@ -363,42 +397,6 @@ def test_closing_during_history_query_releases_reader_and_worker(
             dialog.deleteLater()
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     assert not messages
-
-
-def test_queued_preview_cannot_open_after_history_closes(
-    qtbot, history_db, monkeypatch
-):
-    from types import SimpleNamespace
-
-    dialog = EstimateHistoryDialog(history_db, None)
-    queued = threading.Event()
-    displayed = []
-    manager = SimpleNamespace(
-        show_preview=lambda *args, **kwargs: displayed.append(True)
-    )
-    try:
-        # Start a blocking build so the listener is connected before it completes.
-        release = threading.Event()
-
-        def build():
-            release.wait(2)
-            return object()
-
-        dialog._start_print_preview_build(print_manager=manager, build_preview=build)
-        runner = dialog._preview_builder._runner
-        runner._finished.connect(
-            lambda *args: queued.set(), Qt.ConnectionType.DirectConnection
-        )
-        release.set()
-        assert queued.wait(2)
-        dialog.reject()
-        qtbot.wait(1)
-        assert not displayed
-        assert dialog._preview_builder._progress is None
-        qtbot.waitUntil(lambda: not runner._thread.is_alive())
-    finally:
-        dialog.close()
-        dialog.deleteLater()
 
 
 @pytest.mark.parametrize("failure", ["database", "inventory"])

@@ -205,6 +205,11 @@ def test_busy_or_failed_draft_write_preserves_entry(
     before = widget.item_table.get_all_rows()
     with history_db._broker.maintenance():
         assert not recovery.flush()
+        # An opened estimate is compared with the saved one, which is out of reach.
+        widget._estimate_loaded = True
+        assert not recovery.flush()
+        assert recovery.status == "Waiting"
+        widget._estimate_loaded = False
     assert recovery.flush()
     widget.note_edit.setText("Changed")
     monkeypatch.setattr(

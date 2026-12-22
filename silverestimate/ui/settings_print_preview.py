@@ -1,14 +1,32 @@
-"""Render the actual estimate painter using staged printing preferences."""
+"""A sample estimate, painted as it would print with the choices on screen."""
 
-from PySide6.QtCore import QMarginsF, QSize, Qt
-from PySide6.QtGui import QFont, QPageLayout, QPixmap
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QFont, QPixmap
 from PySide6.QtWidgets import QLabel, QSizePolicy
 
-from .estimate_print_document import EstimatePrintDocument
-from .estimate_print_renderer import EstimatePrintRenderer
-from .print_page_settings import PrintPageSettings, qt_orientation
+from .print_page_settings import PrintPageSettings
+from .print_painter import PrintLayoutError, paint_first_page_image
+from .print_report import estimate_report
 
 ZOOM_FACTOR = 2
+
+SAMPLE_ESTIMATE = {
+    "header": {"voucher_no": "100", "silver_rate": 75000, "note": "Sample estimate"},
+    "items": [
+        {
+            "item_name": "Silver Ring",
+            "gross": 10,
+            "poly": 0.5,
+            "net_wt": 9.5,
+            "purity": 91.6,
+            "wage_rate": 250,
+            "pieces": 1,
+            "fine": 8.702,
+            "wage": 2375,
+        }
+    ]
+    * 6,
+}
 
 
 class SettingsPrintPreview(QLabel):
@@ -28,57 +46,18 @@ class SettingsPrintPreview(QLabel):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._sync_tooltip()
 
-    def render_preferences(self, state, font: QFont) -> None:
-        document = EstimatePrintDocument.from_mapping(
-            {
-                "header": {
-                    "voucher_no": "100",
-                    "date": "2026-09-06",
-                    "silver_rate": 75000,
-                    "note": "Sample estimate",
-                },
-                "items": [
-                    dict(
-                        item_code="RING001",
-                        item_name="Silver Ring",
-                        gross=10,
-                        poly=0.5,
-                        net_wt=9.5,
-                        purity=91.6,
-                        wage_rate=250,
-                        pieces=1,
-                        fine=8.702,
-                        wage=2375,
-                    )
-                    for _ in range(6)
-                ],
-            }
-        )
-        page = PrintPageSettings(
-            margins=state.margins,
-            page_size=state.page_size,
-            orientation=state.orientation,
-            page_width_mm=state.page_width_mm,
-            page_height_mm=state.page_height_mm,
-            page_size_name=state.page_size_name,
-        )
-        page_layout = QPageLayout(
-            page.to_qpage_size(),
-            qt_orientation(page.orientation),
-            QMarginsF(*[float(value) for value in page.margins]),
-            QPageLayout.Unit.Millimeter,
-        )
+    def render_preferences(self, page: PrintPageSettings, font: QFont) -> None:
         try:
-            self._image = QPixmap.fromImage(
-                EstimatePrintRenderer().paint_first_page_image(
-                    document, page_layout, print_font=font
-                )
+            image = paint_first_page_image(
+                estimate_report(SAMPLE_ESTIMATE), page.qt_page_layout(), font
             )
-            self._fit()
-        except (RuntimeError, ValueError) as exc:
+        except PrintLayoutError as exc:
             # Without this the old page comes back over the message on a resize.
             self._image = QPixmap()
             self.setText(str(exc))
+            return
+        self._image = QPixmap.fromImage(image)
+        self._fit()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

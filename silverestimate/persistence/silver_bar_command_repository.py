@@ -1,48 +1,29 @@
-"""Silver-bar writes: all-or-nothing list editing and estimate-driven removal."""
+"""Silver-bar writes: all-or-nothing list editing."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from datetime import datetime
-from typing import Any, Tuple, TypeVar
+from typing import Any, TypeVar
 from uuid import uuid4
 
 from silverestimate.domain.numeric_policy import decimal_value
 from silverestimate.domain.silver_bar_workspace import BarListSnapshot
-from silverestimate.persistence.database_driver import dbapi as sqlite3
+from silverestimate.persistence.errors import storage_errors, write_transaction
 from silverestimate.persistence.silver_bar_query_repository import (
     SilverBarRepositoryBase,
     read_list_snapshot,
 )
 
-from .repository_results import RepositoryFailureKind, RepositoryResult
-
 T = TypeVar("T")
 
 
 class SilverBarCommandRepository(SilverBarRepositoryBase):
-    """Transactional list editing and estimate-driven bar removal."""
+    """Transactional list editing."""
 
-    def _workspace_write(self, operation: Callable[[Any], T]) -> RepositoryResult[T]:
-        conn = self._conn
-        started = False
-        try:
-            if conn is None:
-                raise RuntimeError("No database connection.")
-            conn.execute("BEGIN IMMEDIATE")
-            started = True
-            value = operation(conn)
-            conn.commit()
-            return RepositoryResult.success(value)
-        except ValueError as exc:
-            self._logger.warning("Silver-bar list change refused: %s", exc)
-            return RepositoryResult.failed(RepositoryFailureKind.CONFLICT, str(exc))
-        except Exception as exc:
-            self._logger.exception("Silver-bar list update failed")
-            return RepositoryResult.failed(RepositoryFailureKind.STORAGE, str(exc))
-        finally:
-            if started and conn.in_transaction:
-                conn.rollback()
+    def _workspace_write(self, operation: Callable[[Any], T]) -> T:
+        with storage_errors(self._logger), write_transaction(self._db):
+            return operation(self._db.conn)
 
     @staticmethod
     def _active_snapshot(conn: Any, list_id: int) -> BarListSnapshot:
@@ -94,7 +75,7 @@ class SilverBarCommandRepository(SilverBarRepositoryBase):
 
     def add_bars_to_list(
         self, bar_ids: Iterable[int], list_id: int | None = None, note: str = ""
-    ) -> RepositoryResult[BarListSnapshot]:
+    ) -> BarListSnapshot:
         ids = self._normalize_bar_ids(bar_ids)
 
         def add(conn: Any) -> BarListSnapshot:
@@ -139,7 +120,7 @@ class SilverBarCommandRepository(SilverBarRepositoryBase):
 
     def remove_list_bars(
         self, list_id: int, bar_ids: Iterable[int] | None = None
-    ) -> RepositoryResult[BarListSnapshot]:
+    ) -> BarListSnapshot:
         ids = None if bar_ids is None else self._normalize_bar_ids(bar_ids)
 
         def remove(conn: Any) -> BarListSnapshot:
@@ -165,7 +146,7 @@ class SilverBarCommandRepository(SilverBarRepositoryBase):
                 conn, bar_id, list_id, "Assigned", "In Stock", "Removed from list"
             )
 
-    def delete_active_list(self, list_id: int) -> RepositoryResult[int]:
+    def delete_active_list(self, list_id: int) -> int:
         def delete(conn: Any) -> int:
             snapshot = self._active_snapshot(conn, list_id)
             self._release(conn, list_id, (int(bar["bar_id"]) for bar in snapshot.bars))
@@ -174,9 +155,7 @@ class SilverBarCommandRepository(SilverBarRepositoryBase):
 
         return self._workspace_write(delete)
 
-    def save_active_list_note(
-        self, list_id: int, note: str
-    ) -> RepositoryResult[BarListSnapshot]:
+    def save_active_list_note(self, list_id: int, note: str) -> BarListSnapshot:
         def save(conn: Any) -> BarListSnapshot:
             self._active_snapshot(conn, list_id)
             conn.execute(
@@ -187,9 +166,7 @@ class SilverBarCommandRepository(SilverBarRepositoryBase):
 
         return self._workspace_write(save)
 
-    def issue_printed_list(
-        self, list_id: int, signature: str
-    ) -> RepositoryResult[BarListSnapshot]:
+    def issue_printed_list(self, list_id: int, signature: str) -> BarListSnapshot:
         def issue(conn: Any) -> BarListSnapshot:
             snapshot = self._active_snapshot(conn, list_id)
             if not snapshot.bars:
@@ -215,7 +192,7 @@ class SilverBarCommandRepository(SilverBarRepositoryBase):
 
         return self._workspace_write(issue)
 
-    def reactivate_list(self, list_id: int) -> RepositoryResult[BarListSnapshot]:
+    def reactivate_list(self, list_id: int) -> BarListSnapshot:
         def reactivate(conn: Any) -> BarListSnapshot:
             snapshot = read_list_snapshot(conn, list_id)
             if not snapshot.issued or any(
@@ -240,45 +217,6 @@ class SilverBarCommandRepository(SilverBarRepositoryBase):
             return read_list_snapshot(conn, list_id)
 
         return self._workspace_write(reactivate)
-
-    def delete_bars_for_estimate(self, voucher_no: str) -> Tuple[int, set[Any]]:
-        cursor = self._cursor
-        if not cursor:
-            return 0, set()
-        cursor.execute(
-            "SELECT bar_id, list_id FROM silver_bars WHERE estimate_voucher_no = ?",
-            (voucher_no,),
-        )
-        bars = cursor.fetchall()
-        affected_lists = {row["list_id"] for row in bars if row["list_id"] is not None}
-        cursor.execute(
-            "DELETE FROM silver_bars WHERE estimate_voucher_no = ?", (voucher_no,)
-        )
-        deleted_count = cursor.rowcount
-        return deleted_count, affected_lists
-
-    def cleanup_empty_lists(self, list_ids: Iterable[int]) -> None:
-        cursor = self._cursor
-        if not cursor:
-            return
-        for list_id in list_ids:
-            try:
-                cursor.execute(
-                    "SELECT COUNT(*) FROM silver_bars WHERE list_id = ?", (list_id,)
-                )
-                remaining = cursor.fetchone()[0]
-                if remaining == 0:
-                    cursor.execute(
-                        "DELETE FROM silver_bar_lists WHERE list_id = ?", (list_id,)
-                    )
-                    if cursor.rowcount > 0:
-                        self._logger.info(
-                            "Deleted empty list ID %s after removing its bars.", list_id
-                        )
-            except sqlite3.Error as exc:
-                self._logger.error(
-                    "DB error cleaning list %s: %s", list_id, exc, exc_info=True
-                )
 
 
 __all__ = [

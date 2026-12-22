@@ -32,7 +32,7 @@ silver_bars (1) ----< (M) bar_transfers
 | Column              | Type    | Constraints        | Description                |
 |--------------------|---------|-------------------|----------------------------|
 | voucher_no         | TEXT    | PRIMARY KEY       | Unique estimate ID         |
-| voucher_no_int     | INTEGER |                   | Numeric voucher key for ordering/pagination |
+| voucher_no_int     | INTEGER |                   | Numeric voucher key for ordering |
 | date               | TEXT    | NOT NULL          | Estimate date              |
 | silver_rate        | REAL    | DEFAULT 0         | Current silver rate        |
 | total_gross        | REAL    | DEFAULT 0         | Gross weight total         |

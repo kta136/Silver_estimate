@@ -173,7 +173,11 @@ def test_deletion_error_is_visible_and_not_retryable_without_review(
     assert not dialog.delete_button.isEnabled() and dialog._preview is None
 
 
-def test_settings_range_button_uses_injected_command(qtbot):
+def test_settings_range_button_uses_injected_command(qtbot, settings_stub):
+    from silverestimate.services.main_commands import (
+        MainCommandOutcome,
+        MainCommandStatus,
+    )
     from silverestimate.ui.settings_data_page import (
         DataManagementActions,
         DataManagementPage,
@@ -181,10 +185,18 @@ def test_settings_range_button_uses_injected_command(qtbot):
     )
 
     calls = []
+
+    def delete_range():
+        calls.append(True)
+        return MainCommandOutcome(MainCommandStatus.SUCCESS)
+
+    def unexpected():
+        raise AssertionError("Only the range deletion may run.")
+
     actions = DataManagementActions(
-        *(lambda: None for _ in range(4)),
-        delete_vouchers_by_range=lambda: calls.append(True),
-        close_after_restore=lambda: None,
+        *(unexpected for _ in range(4)),
+        delete_vouchers_by_range=delete_range,
+        close_after_restore=unexpected,
     )
     page = DataManagementPage(SettingsDataController(lambda: None, actions))
     qtbot.addWidget(page)

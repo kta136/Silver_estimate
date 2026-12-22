@@ -27,7 +27,6 @@ def test_about_has_no_web_link(qtbot):
     dialog = AboutDialog()
     qtbot.addWidget(dialog)
 
-    assert not hasattr(dialog, "link_label")
     assert "github" not in dialog.text().lower()
     assert "http" not in dialog.text().lower()
     assert not any(

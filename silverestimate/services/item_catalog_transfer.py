@@ -105,18 +105,7 @@ def import_item_catalog(
         raise ItemCatalogTransferError("Database connection not available.")
 
     items = load_item_catalog_file(file_path)
-    summary = db_manager.upsert_item_catalog(items, replace_existing=replace_existing)
-    if not isinstance(summary, dict):
-        raise ItemCatalogTransferError(
-            getattr(db_manager, "last_error", None)
-            or "Item catalog import could not be applied."
-        )
-    return {
-        "inserted": int(summary.get("inserted", 0)),
-        "updated": int(summary.get("updated", 0)),
-        "deleted": int(summary.get("deleted", 0)),
-        "total": int(summary.get("total", len(items))),
-    }
+    return db_manager.upsert_item_catalog(items, replace_existing=replace_existing)
 
 
 def load_item_catalog_file(file_path: str) -> list[dict[str, Any]]:

@@ -33,7 +33,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "PySide6>=6.11.2,<6.12",
+    "PySide6-Essentials>=6.11.2,<6.12",
     "argon2-cffi>=25.1.0,<26",
     "apsw-sqlite3mc>=3.53.4.0,<4",
 ]
@@ -44,6 +44,7 @@ dev = [
     "pytest>=9.1.1",
     "pytest-qt>=4.5.0",
     "hypothesis>=6.167.1",
+    "pypdfium2>=5.16.0,<6",
     # Code Quality
     "ruff>=0.16.6",
     "mypy>=2.3.1",
@@ -150,15 +151,14 @@ disallow_incomplete_defs = true
 
 [[tool.mypy.overrides]]
 module = [
-    "silverestimate.domain.pagination",
     "silverestimate.infrastructure.latest_request_runner",
     "silverestimate.persistence.silver_bar_command_repository",
     "silverestimate.persistence.silver_bar_query_repository",
-    "silverestimate.persistence.repository_results",
+    "silverestimate.persistence.errors",
     "silverestimate.persistence.silver_bar_synchronization_repository",
     "silverestimate.services.dda_rate_fetcher",
     "silverestimate.services.dda_rate_stream",
-    "silverestimate.ui.print_format_spec",
+    "silverestimate.ui.print_report",
     "silverestimate.ui.settings_live_rates_page",
 ]
 disallow_untyped_defs = true
@@ -207,9 +207,3 @@ module = [
     "silverestimate.ui.silver_bar_optimization_controller",
 ]
 enable_error_code = ["union-attr"]
-
-
-[[tool.mypy.overrides]]
-module = ["silverestimate.ui.preview_build_worker"]
-enable_error_code = ["union-attr"]
-disallow_untyped_defs = true

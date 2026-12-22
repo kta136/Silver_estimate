@@ -44,7 +44,7 @@ def setup_logging(
     enable_error=True,
     enable_debug=True,
     backup_days=DEFAULT_BACKUP_DAYS,
-):
+) -> logging.Logger:
     """
     Configure the logging system for the Silver Estimation App.
 
@@ -62,9 +62,7 @@ def setup_logging(
     """
     # Create log directory if it doesn't exist
     log_path = Path(log_dir)
-    archived_path = log_path / "archived"
     log_path.mkdir(parents=True, exist_ok=True)
-    archived_path.mkdir(parents=True, exist_ok=True)
 
     # Configure root logger
     root_logger = logging.getLogger()
@@ -208,22 +206,6 @@ def cleanup_old_logs(log_dir="logs", max_age_days=1):
                     logger.debug(f"Removed old log file: {file_path}")
                 except Exception as e:
                     logger.warning(f"Failed to remove old log file {file_path}: {e}")
-
-    # Process all log files in the archived directory
-    archived_path = log_path / "archived"
-    if archived_path.exists():
-        for file_path in archived_path.glob("*.log*"):
-            if file_path.is_file():
-                file_time = datetime.fromtimestamp(file_path.stat().st_mtime)
-                if file_time < cutoff:
-                    try:
-                        file_path.unlink()
-                        removed_count += 1
-                        logger.debug(f"Removed old archived log file: {file_path}")
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to remove old archived log file {file_path}: {e}"
-                        )
 
     logger.info(
         f"Log cleanup completed: removed {removed_count} files older than {max_age_days} days"

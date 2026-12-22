@@ -1,22 +1,24 @@
 """Complete print/issue and keyboard workspace flows against encrypted inventory."""
 
-from types import SimpleNamespace
-
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog
 
 from silverestimate.domain.silver_bar_workspace import BarListSnapshot
-from silverestimate.persistence.repository_results import (
-    RepositoryFailureKind,
-    RepositoryResult,
+from silverestimate.persistence.errors import StorageError
+from silverestimate.ui.print_manager import (
+    PrintManager,
+    PrintOutputOutcome,
+    PrintOutputStatus,
 )
-from silverestimate.ui.print_manager import PrintManager
-from silverestimate.ui.print_preview_output import PrintOutputOutcome, PrintOutputStatus
 from silverestimate.ui.silver_bar_history import SilverBarHistoryDialog
 from silverestimate.ui.silver_bar_management import SilverBarWidget
 from silverestimate.ui.silver_bar_optimization import BarSelection
 from tests.silver_bar_workspace_support import bar_list_count, seed_workspace_db
+
+
+def _busy(*_args):
+    raise StorageError("Busy database")
 
 
 @pytest.fixture
@@ -26,7 +28,7 @@ def workspace(qtbot, tmp_path, settings_stub):
     qtbot.addWidget(dialog)
     dialog.show()
     dialog.activateWindow()
-    dialog.apply_snapshot(db.add_bars_to_list([1, 6]).unwrap())
+    dialog.apply_snapshot(db.add_bars_to_list([1, 6]))
     yield dialog, db
     dialog.shutdown()
     db.close()
@@ -51,8 +53,8 @@ def test_printing_issues_and_starts_fresh_without_confirmation(
     qtbot.waitUntil(dialog.weight_search_edit.hasFocus)
     issued = db.get_silver_bar_list_snapshot(list_id)
     assert issued.issued
-    assert len(previews[0].document.bars) == 2
-    assert previews[0].document.bars[1].purity == 125.5
+    rows = previews[0].report.sections[0].rows
+    assert [row[2] for row in rows] == ["99.90", "125.50"]
     assert bar_list_count(db) == 1
     qtbot.waitUntil(lambda: dialog._load_controller.ready_prefix == "")
     assert dialog.suggestions_panel.isVisible()
@@ -96,13 +98,7 @@ def test_storage_failure_retries_with_ctrl_p_without_reprinting(
         lambda *a: printed.append(a) or PrintOutputOutcome(PrintOutputStatus.SUCCESS),
     )
     original = db.issue_printed_list
-    monkeypatch.setattr(
-        db,
-        "issue_printed_list",
-        lambda *a: RepositoryResult.failed(
-            RepositoryFailureKind.STORAGE, "Busy database"
-        ),
-    )
+    monkeypatch.setattr(db, "issue_printed_list", _busy)
     dialog.print_selected_list()
     qtbot.waitUntil(lambda: dialog.retry_issue_button.isVisible())
     assert dialog._list_print_controller.printed is not None
@@ -133,35 +129,33 @@ def test_changed_list_rejects_old_print_and_reprint_of_issued_list_does_not_issu
     dialog, db = workspace
     controller = dialog._list_print_controller
     controller.printed = dialog.snapshot
-    db.remove_list_bars(dialog.current_list_id, [1]).unwrap()
+    db.remove_list_bars(dialog.current_list_id, [1])
     controller.complete_issue()
     assert controller.printed is None
     assert "changed after printing" in dialog.status_label.text()
     current = db.get_silver_bar_list_snapshot(dialog.current_list_id)
-    issued = db.issue_printed_list(current.list_id, current.signature).unwrap()
+    issued = db.issue_printed_list(current.list_id, current.signature)
     dialog.apply_snapshot(issued)
-    manager = SimpleNamespace(
-        quick_print=lambda *a, **k: PrintOutputOutcome(PrintOutputStatus.SUCCESS)
+    monkeypatch.setattr(
+        PrintManager,
+        "quick_print",
+        lambda *a: PrintOutputOutcome(PrintOutputStatus.SUCCESS),
     )
-    controller._preview_ready(manager, None, issued)
+    dialog.print_selected_list()
     assert dialog.current_list_id == issued.list_id
     assert "reprinted" in dialog.status_label.text()
     assert not dialog.weight_search_edit.isEnabled()
 
 
-def test_totals_and_print_use_every_bar_beyond_display_page(workspace, monkeypatch):
+def test_a_long_list_shows_and_totals_every_bar(workspace):
     dialog, _ = workspace
     original = dialog.snapshot
     bars = tuple({**original.bars[1], "bar_id": i} for i in range(1, 1602))
     snapshot = BarListSnapshot(original.details, bars)
     dialog.apply_snapshot(snapshot)
-    assert dialog.list_bars_model.rowCount() == 1500
+    assert dialog.list_bars_model.rowCount() == 1601
     assert "1601 bars" in dialog.list_totals_label.text()
     assert snapshot.fine_weight == 20092.55
-    assert dialog.load_more_button.isVisible()
-    dialog.load_more_list_rows()
-    assert dialog.list_bars_model.rowCount() == 1601
-    assert not dialog.load_more_button.isVisible()
 
 
 def test_optimizer_opens_a_separate_saved_list(workspace):
@@ -212,9 +206,7 @@ def test_an_issued_list_is_a_centred_column_on_a_wide_screen(workspace, qtbot):
     assert dialog.list_card.width() < 1000
 
     current = db.get_silver_bar_list_snapshot(dialog.current_list_id)
-    dialog.apply_snapshot(
-        db.issue_printed_list(current.list_id, current.signature).unwrap()
-    )
+    dialog.apply_snapshot(db.issue_printed_list(current.list_id, current.signature))
     qtbot.wait(40)
 
     # Issued: one column, no wider than 1000 px, with equal space either side.
@@ -244,11 +236,7 @@ def _print_without_issuing(dialog, db, qtbot, monkeypatch):
         lambda *a: printed.append(a) or PrintOutputOutcome(PrintOutputStatus.SUCCESS),
     )
     original = db.issue_printed_list
-    monkeypatch.setattr(
-        db,
-        "issue_printed_list",
-        lambda *a: RepositoryResult.failed(RepositoryFailureKind.STORAGE, "Busy"),
-    )
+    monkeypatch.setattr(db, "issue_printed_list", _busy)
     dialog.print_selected_list()
     qtbot.waitUntil(lambda: dialog.retry_issue_button.isVisible())
     monkeypatch.setattr(db, "issue_printed_list", original)
@@ -288,7 +276,7 @@ def test_an_unfinished_issue_is_dropped_if_the_list_changed(
     _print_without_issuing(dialog, db, qtbot, monkeypatch)
 
     _look_at_history(
-        dialog, qtbot, monkeypatch, lambda: db.remove_list_bars(list_id, [1]).unwrap()
+        dialog, qtbot, monkeypatch, lambda: db.remove_list_bars(list_id, [1])
     )
 
     assert dialog._list_print_controller.printed is None

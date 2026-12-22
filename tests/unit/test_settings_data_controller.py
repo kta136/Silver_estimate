@@ -1,33 +1,43 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
+from dataclasses import replace
 
+import pytest
+
+from silverestimate.persistence.database_manager import (
+    MaintenanceOutcome,
+    MaintenanceStatus,
+)
+from silverestimate.services.main_commands import MainCommandOutcome, MainCommandStatus
 from silverestimate.ui.settings_data_page import (
     DataManagementActions,
     SettingsDataController,
 )
 
+SUCCEEDED = MainCommandOutcome(MainCommandStatus.SUCCESS)
+
 
 class _DatabaseStub:
-    def __init__(self) -> None:
+    def __init__(self, status=MaintenanceStatus.SUCCESS) -> None:
+        self.status = status
         self.backup_destinations: list[str] = []
 
-    def create_encrypted_backup(self, destination: str) -> object:
+    def create_encrypted_backup(self, destination: str) -> MaintenanceOutcome:
         self.backup_destinations.append(destination)
-        return SimpleNamespace(
-            status=SimpleNamespace(name="SUCCESS"),
-            message="Backup created.",
-            path=destination,
-        )
+        return MaintenanceOutcome(self.status, "Backup result.", destination)
 
 
-def _actions(calls: list[str]) -> DataManagementActions:
+def _actions(calls: list[str], outcome=SUCCEEDED) -> DataManagementActions:
+    def record(name: str) -> MainCommandOutcome:
+        calls.append(name)
+        return outcome
+
     return DataManagementActions(
-        delete_all_estimates=lambda: calls.append("delete_estimates"),
-        delete_vouchers_by_range=lambda: calls.append("delete_range"),
-        delete_all_data=lambda: calls.append("delete_data"),
-        restore_item_catalog=lambda: calls.append("restore_catalog"),
-        create_item_catalog_backup=lambda: calls.append("backup_catalog"),
+        delete_all_estimates=lambda: record("delete_estimates"),
+        delete_vouchers_by_range=lambda: record("delete_range"),
+        delete_all_data=lambda: record("delete_data"),
+        restore_item_catalog=lambda: record("restore_catalog"),
+        create_item_catalog_backup=lambda: record("backup_catalog"),
         close_after_restore=lambda: calls.append("close"),
     )
 
@@ -61,7 +71,7 @@ def test_database_backup_returns_an_explicit_outcome() -> None:
     backup = controller.create_database_backup("counter-backup")
 
     assert backup.succeeded
-    assert backup.message == "Backup created."
+    assert backup.message == "Backup result."
     assert backup.path == "counter-backup.sedbbackup"
     assert database.backup_destinations == ["counter-backup.sedbbackup"]
 
@@ -72,38 +82,42 @@ def test_database_actions_report_unavailable_or_failed_dependencies() -> None:
     assert not unavailable.create_database_backup("backup").succeeded
     assert not unavailable.restore_database("backup", "password").succeeded
 
-    failing_actions = DataManagementActions(
-        delete_all_estimates=lambda: False,
-        delete_vouchers_by_range=lambda: False,
-        delete_all_data=lambda: (_ for _ in ()).throw(RuntimeError("wipe failed")),
-        restore_item_catalog=lambda: None,
-        create_item_catalog_backup=lambda: None,
-        close_after_restore=lambda: None,
-    )
-    controller = SettingsDataController(lambda: None, failing_actions)
+    def fail() -> MainCommandOutcome:
+        raise RuntimeError("wipe failed")
 
-    assert not controller.delete_all_estimates().succeeded
+    controller = SettingsDataController(
+        lambda: None, replace(_actions([]), delete_all_data=fail)
+    )
+
     failed = controller.delete_all_data()
     assert not failed.succeeded
     assert failed.message == "wipe failed"
 
 
-def test_cancelled_application_command_is_not_reported_as_an_error() -> None:
-    cancelled_command = SimpleNamespace(
-        succeeded=False,
-        cancelled=True,
-        message="",
-    )
-    actions = DataManagementActions(
-        delete_all_estimates=lambda: cancelled_command,
-        delete_vouchers_by_range=lambda: cancelled_command,
-        delete_all_data=lambda: None,
-        restore_item_catalog=lambda: None,
-        create_item_catalog_backup=lambda: None,
-        close_after_restore=lambda: None,
-    )
+@pytest.mark.parametrize(
+    ("status", "succeeded", "cancelled"),
+    [
+        (MainCommandStatus.SUCCESS, True, False),
+        (MainCommandStatus.STARTED, True, False),
+        (MainCommandStatus.CANCELLED, False, True),
+        (MainCommandStatus.FAILED, False, False),
+    ],
+)
+def test_a_command_reports_its_own_outcome(status, succeeded, cancelled) -> None:
+    actions = _actions([], MainCommandOutcome(status, "What happened."))
 
     result = SettingsDataController(lambda: None, actions).delete_all_estimates()
 
-    assert result.cancelled
-    assert not result.succeeded
+    assert (result.succeeded, result.cancelled) == (succeeded, cancelled)
+    assert result.message == "What happened."
+
+
+def test_a_backup_that_did_not_succeed_is_never_reported_as_made() -> None:
+    database = _DatabaseStub(MaintenanceStatus.ROLLED_BACK)
+
+    backup = SettingsDataController(
+        lambda: database, _actions([])
+    ).create_database_backup("counter-backup")
+
+    assert not backup.succeeded
+    assert backup.message == "Backup result."

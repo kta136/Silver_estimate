@@ -60,9 +60,9 @@ def test_item_and_voucher_drilldown_reconcile_with_the_selected_period(sales_db)
 
 def test_catalog_changes_do_not_change_reported_codes_names_or_weights(sales_db):
     before = report(sales_db, level="item")
-    assert sales_db.delete_item("REG001")
+    sales_db.delete_item("REG001")
     assert report(sales_db, level="item") == before
-    assert sales_db.add_item("REG001", "Replacement catalog name", 30, "WT", 0)
+    sales_db.add_item("REG001", "Replacement catalog name", 30, "WT", 0)
     assert report(sales_db, level="item") == before
     assert report(sales_db, item_search=" reg001 ").totals.sale_fine == Decimal(
         "16.883"
@@ -85,7 +85,7 @@ def test_edited_backdated_and_deleted_estimates_are_reflected(sales_db):
     result = report(sales_db, grouping="month")
     assert result.rows[0].weights.sale_net == 0
     assert result.rows[1].weights.sale_net == 14
-    assert sales_db.delete_single_estimate("2")
+    sales_db.delete_single_estimate("2")
     assert report(sales_db).totals.sale_net == 12
 
 

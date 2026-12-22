@@ -30,8 +30,6 @@ def test_setup_dialog_omits_reset_action_and_keeps_secondary_fields(qtbot):
         assert dialog.ok_button.text() == "Create Passwords"
         assert dialog.cancel_button.text() == "Exit"
         assert not hasattr(dialog, "reset_button")
-        # One explanation covers both rules; it is not said twice.
-        assert not hasattr(dialog, "password_help_label")
         requirements = dialog.password_requirements_label.text()
         assert "two different passwords" in requirements
         assert "at least 8 characters" in requirements

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from typing import Any
-
 import pytest
 
+from silverestimate.infrastructure.settings import (
+    ApplicationSettings,
+    SettingsKey,
+)
 from silverestimate.services.settings_service import FontSettings
 from silverestimate.ui.settings_appearance_page import (
     AppearanceSettingsActions,
@@ -12,27 +14,8 @@ from silverestimate.ui.settings_appearance_page import (
 )
 
 
-class _MemorySettings:
-    def __init__(self, values: dict[str, object] | None = None) -> None:
-        self.values = dict(values or {})
-
-    def value(  # noqa: A002 - mirrors the QSettings API
-        self,
-        key: str,
-        default: Any = None,
-        type: Any = None,
-    ) -> Any:
-        del type
-        return self.values.get(key, default)
-
-    def setValue(self, key: str, value: Any) -> None:
-        self.values[key] = value
-
-    def remove(self, key: str) -> None:
-        self.values.pop(key, None)
-
-    def sync(self) -> bool:
-        return True
+def _stored(settings: ApplicationSettings) -> dict[str, object]:
+    return {key: settings.read(key) for key in SettingsKey if settings.contains(key)}
 
 
 def _recording_actions(
@@ -40,20 +23,19 @@ def _recording_actions(
     *,
     rejected: str | None = None,
 ) -> AppearanceSettingsActions:
-    def record(label: str, value: object) -> object:
+    def record(label: str, value: object) -> bool:
         calls.append((label, value))
         return label != rejected
 
     return AppearanceSettingsActions(
-        apply_print_font=lambda value: record("font", value),
         apply_table_font_size=lambda value: record("table", value),
         apply_breakdown_font_size=lambda value: record("breakdown", value),
         apply_final_calc_font_size=lambda value: record("final", value),
     )
 
 
-def test_load_state_normalizes_invalid_and_out_of_range_values() -> None:
-    settings = _MemorySettings(
+def test_load_state_normalizes_invalid_and_out_of_range_values(make_settings) -> None:
+    settings = make_settings(
         {
             "font/family": "",
             "font/size_float": "invalid",
@@ -78,8 +60,10 @@ def test_load_state_normalizes_invalid_and_out_of_range_values() -> None:
     )
 
 
-def test_apply_state_uses_narrow_actions_then_persists_typed_values() -> None:
-    settings = _MemorySettings()
+def test_apply_state_uses_narrow_actions_then_persists_typed_values(
+    make_settings,
+) -> None:
+    settings = make_settings()
     calls: list[tuple[str, object]] = []
     controller = SettingsAppearanceController(
         settings,
@@ -95,12 +79,11 @@ def test_apply_state_uses_narrow_actions_then_persists_typed_values() -> None:
     controller.apply_state(state)
 
     assert calls == [
-        ("font", state.print_font),
         ("table", 12),
         ("breakdown", 11),
         ("final", 18),
     ]
-    assert settings.values == {
+    assert _stored(settings) == {
         "ui/font_family": "Segoe UI",
         "ui/row_density": "compact",
         "ui/alternating_rows": True,
@@ -113,8 +96,10 @@ def test_apply_state_uses_narrow_actions_then_persists_typed_values() -> None:
     }
 
 
-def test_rejected_runtime_value_does_not_persist_appearance_settings() -> None:
-    settings = _MemorySettings({"existing": "value"})
+def test_rejected_runtime_value_does_not_persist_appearance_settings(
+    make_settings,
+) -> None:
+    settings = make_settings({"ui/row_density": "comfortable"})
     calls: list[tuple[str, object]] = []
     controller = SettingsAppearanceController(
         settings,
@@ -124,12 +109,12 @@ def test_rejected_runtime_value_does_not_persist_appearance_settings() -> None:
     with pytest.raises(RuntimeError, match="breakdown font size"):
         controller.apply_state(AppearanceSettingsState())
 
-    assert settings.values == {"existing": "value"}
-    assert [label for label, _value in calls] == ["font", "table", "breakdown"]
+    assert _stored(settings) == {"ui/row_density": "comfortable"}
+    assert [label for label, _value in calls] == ["table", "breakdown"]
 
 
-def test_validation_runs_before_runtime_or_persistence_changes() -> None:
-    settings = _MemorySettings()
+def test_validation_runs_before_runtime_or_persistence_changes(make_settings) -> None:
+    settings = make_settings()
     calls: list[tuple[str, object]] = []
     controller = SettingsAppearanceController(
         settings,
@@ -141,4 +126,4 @@ def test_validation_runs_before_runtime_or_persistence_changes() -> None:
         controller.apply_state(invalid_state)
 
     assert not calls
-    assert not settings.values
+    assert not _stored(settings)

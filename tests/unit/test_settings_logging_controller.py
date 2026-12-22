@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from typing import Any
-
 import pytest
 
+from silverestimate.infrastructure.settings import (
+    ApplicationSettings,
+    SettingsKey,
+)
 from silverestimate.ui import settings_logging_page as page_module
 from silverestimate.ui.settings_logging_page import (
     LoggingSettingsState,
@@ -11,27 +13,8 @@ from silverestimate.ui.settings_logging_page import (
 )
 
 
-class _MemorySettings:
-    def __init__(self, values: dict[str, object] | None = None) -> None:
-        self.values = dict(values or {})
-
-    def value(  # noqa: A002 - mirrors the QSettings API
-        self,
-        key: str,
-        default: Any = None,
-        type: Any = None,
-    ) -> Any:
-        del type
-        return self.values.get(key, default)
-
-    def setValue(self, key: str, value: Any) -> None:
-        self.values[key] = value
-
-    def remove(self, key: str) -> None:
-        self.values.pop(key, None)
-
-    def sync(self) -> bool:
-        return True
+def _stored(settings: ApplicationSettings) -> dict[str, object]:
+    return {key: settings.read(key) for key in SettingsKey if settings.contains(key)}
 
 
 def _controller(
@@ -54,8 +37,8 @@ def _controller(
     return SettingsLoggingController(settings)
 
 
-def test_load_state_normalizes_logging_values() -> None:
-    settings = _MemorySettings(
+def test_load_state_normalizes_logging_values(make_settings) -> None:
+    settings = make_settings(
         {
             "logging/level": "detailed",
             "logging/auto_cleanup": "enabled",
@@ -72,13 +55,15 @@ def test_load_state_normalizes_logging_values() -> None:
     )
 
 
-def test_apply_state_persists_group_before_reconfiguring_runtime(monkeypatch) -> None:
-    settings = _MemorySettings()
+def test_apply_state_persists_group_before_reconfiguring_runtime(
+    monkeypatch, make_settings
+) -> None:
+    settings = make_settings()
     observed: list[dict[str, object]] = []
     controller = _controller(
         monkeypatch,
         settings,
-        reconfigure=lambda: observed.append(dict(settings.values)),
+        reconfigure=lambda: observed.append(dict(_stored(settings))),
     )
     state = LoggingSettingsState(
         level="errors",
@@ -88,17 +73,19 @@ def test_apply_state_persists_group_before_reconfiguring_runtime(monkeypatch) ->
 
     controller.apply_state(state)
 
-    assert observed == [settings.values]
-    assert settings.values == {
+    assert observed == [_stored(settings)]
+    assert _stored(settings) == {
         "logging/level": "errors",
         "logging/auto_cleanup": True,
         "logging/cleanup_days": 30,
     }
 
 
-def test_apply_failure_restores_previous_logging_state(monkeypatch) -> None:
+def test_apply_failure_restores_previous_logging_state(
+    monkeypatch, make_settings
+) -> None:
     previous = LoggingSettingsState()
-    settings = _MemorySettings(
+    settings = make_settings(
         {
             "logging/level": previous.level,
             "logging/auto_cleanup": previous.auto_cleanup,
@@ -122,10 +109,12 @@ def test_apply_failure_restores_previous_logging_state(monkeypatch) -> None:
     assert attempts == 2
 
 
-def test_cleanup_and_folder_actions_report_their_outcomes(monkeypatch) -> None:
+def test_cleanup_and_folder_actions_report_their_outcomes(
+    monkeypatch, make_settings
+) -> None:
     controller = _controller(
         monkeypatch,
-        _MemorySettings(),
+        make_settings(),
         cleanup=lambda days: days + 2,
         open_logs_folder=lambda: False,
     )
@@ -138,8 +127,10 @@ def test_cleanup_and_folder_actions_report_their_outcomes(monkeypatch) -> None:
     )
 
 
-def test_an_unknown_stored_level_falls_back_to_normal_and_cannot_be_applied() -> None:
-    settings = _MemorySettings({"logging/level": "verbose"})
+def test_an_unknown_stored_level_falls_back_to_normal_and_cannot_be_applied(
+    make_settings,
+) -> None:
+    settings = make_settings({"logging/level": "verbose"})
     controller = SettingsLoggingController(settings)
 
     assert controller.load_state().level == "normal"

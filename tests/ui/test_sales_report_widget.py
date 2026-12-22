@@ -105,7 +105,7 @@ def test_reopening_reflects_edit_and_delete_without_manual_refresh(sales_screen,
     qtbot.waitUntil(lambda: not widget._loading)
     assert widget.total_labels[0].text() == "32.00 g"
     widget.hide()
-    assert db.delete_single_estimate("2")
+    db.delete_single_estimate("2")
     widget.show()
     qtbot.waitUntil(lambda: not widget._loading)
     assert widget.total_labels[0].text() == "12.00 g"

@@ -21,6 +21,7 @@ from silverestimate.domain.estimate_entry import (
     EstimateEntryRowState,
     EstimateEntrySnapshot,
 )
+from silverestimate.persistence.errors import RefusedError
 from silverestimate.presenter import LoadedEstimate, SaveItem, SaveOutcome
 from silverestimate.ui import estimate_entry_workflow_controller as workflow_module
 from silverestimate.ui.estimate_entry_workflow_controller import (
@@ -161,7 +162,7 @@ class _Host(QWidget):
         super().__init__()
         self.logger = logging.getLogger("test.workflow")
         self.presenter = None
-        self.main_window = types.SimpleNamespace(print_font=None)
+        self.main_window = types.SimpleNamespace()
         self.db_manager = object()
         self.initializing = False
         self._loading_estimate = False
@@ -221,6 +222,9 @@ class _Host(QWidget):
         self.status_calls.append((message, timeout))
         self.notifications.append(message)
         self.notification_levels.append(level)
+
+    def take_lookup_failure(self) -> str | None:
+        return None
 
     def refresh_status_line(self) -> None:
         pass
@@ -469,7 +473,7 @@ def test_delete_current_estimate_success_clears_form(workflow_host, monkeypatch)
     host, controller = workflow_host
     host.set_voucher_number("DEL1")
     host._estimate_loaded = True
-    host.presenter = types.SimpleNamespace(delete_estimate=lambda voucher_no: True)
+    host.presenter = types.SimpleNamespace(delete_estimate=lambda voucher_no: None)
     host.clear_calls = []
     controller.clear_form = lambda confirm=False: host.clear_calls.append(confirm)
 
@@ -487,10 +491,11 @@ def test_delete_current_estimate_failure_shows_warning(workflow_host, monkeypatc
     host, controller = workflow_host
     host.set_voucher_number("DEL2")
     host._estimate_loaded = True
-    host.presenter = types.SimpleNamespace(delete_estimate=lambda voucher_no: False)
-    host.db_manager = types.SimpleNamespace(
-        last_error="Estimate has issued silver bars."
-    )
+
+    def refuse(_voucher_no):
+        raise RefusedError("Estimate has issued silver bars.")
+
+    host.presenter = types.SimpleNamespace(delete_estimate=refuse)
 
     controller.delete_current_estimate()
 
@@ -656,9 +661,8 @@ def test_prompt_item_selection_and_open_history_dialog(workflow_host, monkeypatc
             return {"code": "SEL001"}
 
     class _HistoryDialog:
-        def __init__(self, db_manager, main_window_ref=None, parent=None):
+        def __init__(self, db_manager, parent=None):
             self.db_manager = db_manager
-            self.main_window_ref = main_window_ref
             self.parent = parent
             self.selected_voucher = "H001"
             self.deleted_vouchers = set()

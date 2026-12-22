@@ -35,10 +35,11 @@ class SilverBarOptimizationController:
                     "Try a wider range."
                 )
                 return
-            result = self.host.db_manager.add_bars_to_list(
-                [bar["bar_id"] for bar in found.bars], note=dialog.list_name
-            )
-            if self.host.accept_change(result):
+            if self.host.accept_change(
+                lambda: self.host.db_manager.add_bars_to_list(
+                    [bar["bar_id"] for bar in found.bars], note=dialog.list_name
+                )
+            ):
                 self.host.weight_search_edit.clear()
                 self.host.set_status(
                     "Optimal list created · Saved automatically."

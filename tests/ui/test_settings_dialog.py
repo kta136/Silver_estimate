@@ -2,7 +2,6 @@ import types
 
 import pytest
 from PySide6.QtCore import QPoint, QRect, QSize, Qt
-from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QBoxLayout,
     QDialog,
@@ -13,6 +12,7 @@ from PySide6.QtWidgets import (
 
 from silverestimate.infrastructure.settings import SettingsKey, get_app_settings
 from silverestimate.security import credential_store
+from silverestimate.services.main_commands import MainCommandOutcome, MainCommandStatus
 from silverestimate.ui.application_theme import apply_light_application_theme
 from silverestimate.ui.settings_dialog import SettingsDialog
 from silverestimate.ui.themed_controls import (
@@ -50,27 +50,22 @@ class _MessageBoxStub:
         return None
 
 
+def _cancelled() -> MainCommandOutcome:
+    return MainCommandOutcome(MainCommandStatus.CANCELLED)
+
+
 def _make_main_window(estimate_layout, *, db=None):
     return types.SimpleNamespace(
-        print_font=QFont("Arial", 10),
         estimate_widget=types.SimpleNamespace(layout_controller=estimate_layout),
-        show_catalog_restore_dialog=lambda: None,
-        show_catalog_backup_dialog=lambda: None,
-        delete_all_estimates=lambda: None,
-        delete_vouchers_by_range=lambda: None,
-        delete_all_data=lambda: None,
+        show_catalog_restore_dialog=_cancelled,
+        show_catalog_backup_dialog=_cancelled,
+        delete_all_estimates=_cancelled,
+        delete_vouchers_by_range=_cancelled,
+        delete_all_data=_cancelled,
         close_after_restore=lambda: None,
         reconfigure_live_rate_from_settings=lambda: None,
         db=db or object(),
     )
-
-
-class _PrinterStub:
-    def __init__(self, name):
-        self._name = name
-
-    def printerName(self):
-        return self._name
 
 
 def test_settings_dialog_uses_visible_arrow_controls(qtbot, qt_app, settings_stub):
@@ -86,10 +81,7 @@ def test_settings_dialog_uses_visible_arrow_controls(qtbot, qt_app, settings_stu
         assert isinstance(dialog.appearance_page.table_font_size_spin, ThemedSpinBox)
         assert isinstance(dialog.print_page.preview_zoom_spin, ThemedDoubleSpinBox)
         assert isinstance(dialog.appearance_page.density_combo, ThemedComboBox)
-        # The totals panel has one place, beside the table; nothing to choose.
-        assert not hasattr(dialog.appearance_page, "totals_position_combo")
         assert isinstance(dialog.print_page.printer_combo, ThemedComboBox)
-        assert not hasattr(dialog.print_page, "estimate_format_combo")
         assert [
             dialog.print_page.page_size_combo.itemText(index)
             for index in range(dialog.print_page.page_size_combo.count())
@@ -156,8 +148,8 @@ def test_settings_apply_persists_print_preferences(
     del qt_app, settings_stub
     settings = get_app_settings()
     monkeypatch.setattr(
-        "silverestimate.ui.settings_print_controller.QPrinterInfo.availablePrinters",
-        lambda: [_PrinterStub("Warehouse Printer"), _PrinterStub("Counter Printer")],
+        "silverestimate.ui.settings_print_page.available_printer_names",
+        lambda: {"Warehouse Printer", "Counter Printer"},
     )
     monkeypatch.setattr(
         "silverestimate.infrastructure.logger.reconfigure_logging", lambda: None
@@ -178,14 +170,14 @@ def test_settings_apply_persists_print_preferences(
         dialog.print_page.preview_zoom_spin.setValue(1.75)
         dialog.print_page.printer_combo.setCurrentText("Warehouse Printer")
         dialog.print_page.page_size_combo.setCurrentText("Legal")
-        dialog.print_page.orientation_combo.setCurrentText("Landscape")
+        dialog.print_page.orientation_combo.setCurrentText("Portrait")
 
         assert dialog.apply_settings() is True
-        assert settings.value("print/margins") == "12,3,14,4"
-        assert settings.value("print/preview_zoom") == 1.75
-        assert settings.value("print/default_printer") == "Warehouse Printer"
-        assert settings.value("print/page_size") == "Legal"
-        assert settings.value("print/orientation") == "Landscape"
+        assert settings.read("print/margins") == "12,3,14,4"
+        assert settings.read("print/preview_zoom") == 1.75
+        assert settings.read("print/default_printer") == "Warehouse Printer"
+        assert settings.read("print/page_size") == "Legal"
+        assert settings.read("print/orientation") == "Portrait"
     finally:
         dialog.deleteLater()
 
@@ -195,15 +187,15 @@ def test_settings_dialog_uses_defaults_for_invalid_print_settings(
 ):
     del qt_app, settings_stub
     settings = get_app_settings()
-    settings.setValue("print/margins", "broken")
-    settings.setValue("print/preview_zoom", "not-a-number")
-    settings.setValue("print/page_size", "Tabloid")
-    settings.setValue("print/orientation", "Sideways")
-    settings.setValue("print/default_printer", "Missing Printer")
+    settings.set("print/margins", "broken")
+    settings.set("print/preview_zoom", "not-a-number")
+    settings.set("print/page_size", "Tabloid")
+    settings.set("print/orientation", "Sideways")
+    settings.set("print/default_printer", "Missing Printer")
 
     monkeypatch.setattr(
-        "silverestimate.ui.settings_print_controller.QPrinterInfo.availablePrinters",
-        lambda: [_PrinterStub("Counter Printer")],
+        "silverestimate.ui.settings_print_page.available_printer_names",
+        lambda: {"Counter Printer"},
     )
 
     estimate_widget = types.SimpleNamespace(
@@ -235,20 +227,20 @@ def test_settings_apply_leaves_untouched_print_settings_alone(
 ):
     del qt_app, settings_stub
     settings = get_app_settings()
-    settings.setValue("print/default_printer", "Missing Printer")
-    settings.setValue("print/preview_zoom", 1.2345)
-    settings.setValue("print/page_size", "Counter Slip")
-    settings.setValue("print/page_size_name", "Counter Slip")
-    settings.setValue("print/page_width_mm", 120.0)
-    settings.setValue("print/page_height_mm", 190.0)
+    settings.set("print/default_printer", "Missing Printer")
+    settings.set("print/preview_zoom", 1.2345)
+    settings.set("print/page_size", "Counter Slip")
+    settings.set("print/page_size_name", "Counter Slip")
+    settings.set("print/page_width_mm", 120.0)
+    settings.set("print/page_height_mm", 190.0)
     expected = {
-        key: settings.value(key)
-        for key in settings.allKeys()
-        if key.startswith("print/")
+        key: settings.read(key)
+        for key in SettingsKey
+        if key.startswith("print/") and settings.contains(key)
     }
     monkeypatch.setattr(
-        "silverestimate.ui.settings_print_controller.QPrinterInfo.availablePrinters",
-        lambda: [_PrinterStub("Counter Printer")],
+        "silverestimate.ui.settings_print_page.available_printer_names",
+        lambda: {"Counter Printer"},
     )
     monkeypatch.setattr(
         "silverestimate.infrastructure.logger.reconfigure_logging", lambda: None
@@ -263,15 +255,13 @@ def test_settings_apply_leaves_untouched_print_settings_alone(
     try:
         if change_margin:
             dialog.print_page.margin_left_spin.setValue(15)
-            # Settings that belong together are stored together.
             expected["print/margins"] = "15,2,10,2"
-            expected["print/orientation"] = "Landscape"
 
         assert dialog.apply_settings() is True
         assert {
-            key: settings.value(key)
-            for key in settings.allKeys()
-            if key.startswith("print/")
+            key: settings.read(key)
+            for key in SettingsKey
+            if key.startswith("print/") and settings.contains(key)
         } == expected
     finally:
         dialog.deleteLater()
@@ -282,11 +272,11 @@ def test_settings_dialog_preserves_portrait_orientation(
 ):
     del qt_app, settings_stub
     settings = get_app_settings()
-    settings.setValue("print/orientation", "Portrait")
+    settings.set("print/orientation", "Portrait")
 
     monkeypatch.setattr(
-        "silverestimate.ui.settings_print_controller.QPrinterInfo.availablePrinters",
-        lambda: [],
+        "silverestimate.ui.settings_print_page.available_printer_names",
+        set,
     )
 
     estimate_widget = types.SimpleNamespace(
@@ -309,8 +299,8 @@ def test_settings_apply_persists_ui_preferences(
     settings = get_app_settings()
     _MessageBoxStub.reset()
     monkeypatch.setattr(
-        "silverestimate.ui.settings_print_controller.QPrinterInfo.availablePrinters",
-        lambda: [],
+        "silverestimate.ui.settings_print_page.available_printer_names",
+        set,
     )
 
     applied = []
@@ -332,9 +322,9 @@ def test_settings_apply_persists_ui_preferences(
         dialog.appearance_page.final_calc_font_size_spin.setValue(18)
 
         assert dialog.apply_settings() is True
-        assert settings.value("ui/table_font_size") == 12
-        assert settings.value("ui/breakdown_font_size") == 11
-        assert settings.value("ui/final_calc_font_size") == 18
+        assert settings.read("ui/table_font_size") == 12
+        assert settings.read("ui/breakdown_font_size") == 11
+        assert settings.read("ui/final_calc_font_size") == 18
         assert not settings.contains("ui/estimate_totals_position")
         # Each size reaches the estimate screen once, with the value chosen.
         assert sorted(applied) == [("breakdown", 11), ("final", 18), ("table", 12)]
@@ -361,8 +351,8 @@ def test_settings_save_appearance_on_real_estimate_screen(
         "silverestimate.ui.settings_dialog.QMessageBox", _MessageBoxStub
     )
     monkeypatch.setattr(
-        "silverestimate.ui.settings_print_controller.QPrinterInfo.availablePrinters",
-        lambda: [],
+        "silverestimate.ui.settings_print_page.available_printer_names",
+        set,
     )
     monkeypatch.setattr(
         "silverestimate.infrastructure.logger.reconfigure_logging", lambda: None
@@ -386,9 +376,9 @@ def test_settings_save_appearance_on_real_estimate_screen(
     if save_button == QDialogButtonBox.StandardButton.Ok:
         assert dialog.result() == QDialog.DialogCode.Accepted
     settings = get_app_settings()
-    assert settings.value("ui/table_font_size") == 13
-    assert settings.value("ui/breakdown_font_size") == 12
-    assert settings.value("ui/final_calc_font_size") == 18
+    assert settings.read("ui/table_font_size") == 13
+    assert settings.read("ui/breakdown_font_size") == 12
+    assert settings.read("ui/final_calc_font_size") == 18
     assert estimate.item_table.font().pointSize() == 13
     assert not estimate.item_table.alternatingRowColors()
     assert estimate.totals_panel.total_fine_label.font().pointSize() == 12
@@ -399,7 +389,7 @@ def test_settings_save_appearance_on_real_estimate_screen(
     assert reopened.appearance_page.table_font_size_spin.value() == 13
     reopened.appearance_page.table_font_size_spin.setValue(15)
     reopened.buttonBox.button(QDialogButtonBox.StandardButton.Cancel).click()
-    assert settings.value("ui/table_font_size") == 13
+    assert settings.read("ui/table_font_size") == 13
     assert estimate.item_table.font().pointSize() == 13
     reloaded_estimate = make_estimate_widget(fake_db)
     assert reloaded_estimate.item_table.font().pointSize() == 13
@@ -419,8 +409,8 @@ def test_apply_stays_visible_and_reenables_after_repeated_text_changes(
         "silverestimate.ui.settings_dialog.QMessageBox", _MessageBoxStub
     )
     monkeypatch.setattr(
-        "silverestimate.ui.settings_print_controller.QPrinterInfo.availablePrinters",
-        lambda: [],
+        "silverestimate.ui.settings_print_page.available_printer_names",
+        set,
     )
     monkeypatch.setattr(
         "silverestimate.infrastructure.logger.reconfigure_logging", lambda: None
@@ -466,8 +456,8 @@ def test_settings_apply_persists_logging_preferences(
     settings = get_app_settings()
     reconfigure_calls = []
     monkeypatch.setattr(
-        "silverestimate.ui.settings_print_controller.QPrinterInfo.availablePrinters",
-        lambda: [],
+        "silverestimate.ui.settings_print_page.available_printer_names",
+        set,
     )
     monkeypatch.setattr(
         "silverestimate.infrastructure.logger.reconfigure_logging",
@@ -489,9 +479,9 @@ def test_settings_apply_persists_logging_preferences(
         assert page.cleanup_days_spin.suffix() == " days"
 
         assert dialog.apply_settings() is True
-        assert settings.value("logging/level") == "detailed"
-        assert settings.value("logging/auto_cleanup") is True
-        assert settings.value("logging/cleanup_days") == 30
+        assert settings.read("logging/level") == "detailed"
+        assert settings.read("logging/auto_cleanup") is True
+        assert settings.read("logging/cleanup_days") == 30
         assert reconfigure_calls == [True]
     finally:
         dialog.deleteLater()
@@ -502,10 +492,10 @@ def test_settings_apply_can_clear_default_printer(
 ):
     del qt_app, settings_stub
     settings = get_app_settings()
-    settings.setValue("print/default_printer", "Warehouse Printer")
+    settings.set("print/default_printer", "Warehouse Printer")
     monkeypatch.setattr(
-        "silverestimate.ui.settings_print_controller.QPrinterInfo.availablePrinters",
-        lambda: [_PrinterStub("Warehouse Printer")],
+        "silverestimate.ui.settings_print_page.available_printer_names",
+        lambda: {"Warehouse Printer"},
     )
     monkeypatch.setattr(
         "silverestimate.infrastructure.logger.reconfigure_logging", lambda: None
@@ -524,7 +514,7 @@ def test_settings_apply_can_clear_default_printer(
         )
 
         assert dialog.apply_settings() is True
-        assert settings.value("print/default_printer") is None
+        assert settings.read("print/default_printer") is None
     finally:
         dialog.deleteLater()
 
@@ -534,13 +524,13 @@ def test_settings_dialog_uses_defaults_for_invalid_ui_preferences(
 ):
     del qt_app, settings_stub
     settings = get_app_settings()
-    settings.setValue("ui/table_font_size", "invalid")
-    settings.setValue("ui/breakdown_font_size", None)
-    settings.setValue("ui/final_calc_font_size", "huge")
+    settings.set("ui/table_font_size", "invalid")
+    settings.set("ui/breakdown_font_size", None)
+    settings.set("ui/final_calc_font_size", "huge")
 
     monkeypatch.setattr(
-        "silverestimate.ui.settings_print_controller.QPrinterInfo.availablePrinters",
-        lambda: [],
+        "silverestimate.ui.settings_print_page.available_printer_names",
+        set,
     )
 
     estimate_widget = types.SimpleNamespace(

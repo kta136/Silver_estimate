@@ -297,8 +297,7 @@ class SilverBarManagementUiBuilder:
         h.suggestions_panel.installEventFilter(h)
         layout.addWidget(h.suggestions_panel, 1)
         layout.addWidget(self._available_empty_state(), 1)
-        h.suggestions_hint = self.hint("↑ ↓ choose    Enter add to list    Esc clear")
-        layout.addWidget(h.suggestions_hint)
+        layout.addWidget(self.hint("↑ ↓ choose    Enter add to list    Esc clear"))
         return h.available_card
 
     def _available_empty_state(self) -> QWidget:
@@ -358,9 +357,6 @@ class SilverBarManagementUiBuilder:
         hint_row.setContentsMargins(0, 0, 14, 0)
         h.list_hint = self.hint("Del remove selected    Shift+Tab available bars")
         hint_row.addWidget(h.list_hint, 1)
-        h.load_more_button = self.button("Load More", h.load_more_list_rows)
-        h.load_more_button.hide()
-        hint_row.addWidget(h.load_more_button)
         layout.addLayout(hint_row)
         h.list_totals_label = TotalsStrip(
             ("Bars", "Total weight", "Total fine"), parent=h.list_card

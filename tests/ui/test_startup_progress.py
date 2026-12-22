@@ -10,12 +10,13 @@ from silverestimate.controllers.startup_controller import (
     StartupController,
     StartupStatus,
 )
+from silverestimate.persistence import database_manager
 from silverestimate.persistence.database_manager import DatabaseManager
 from silverestimate.security import credential_store
 from silverestimate.services.auth_service import AuthenticationResult
 
 
-def test_startup_validation_is_responsive_and_preload_starts_after_ui_attach(
+def test_startup_validation_is_responsive_and_attaches_on_the_ui_thread(
     qtbot, tmp_path, monkeypatch
 ):
     path = tmp_path / "startup.db"
@@ -32,13 +33,14 @@ def test_startup_validation_is_responsive_and_preload_starts_after_ui_attach(
             assert release.wait(5)
             super().validate_database(connection, **kwargs)
 
-        def start_preload_item_cache(self):
+        def attach_prepared_connection(self):
+            super().attach_prepared_connection()
             assert self.conn is not None
             assert self._session.is_owner()
-            stages.append(("preload", threading.get_ident()))
+            stages.append(("attach", threading.get_ident()))
 
     monkeypatch.setattr(startup_module, "DB_PATH", str(path))
-    monkeypatch.setattr(startup_module, "DatabaseManager", ObservedDatabase)
+    monkeypatch.setattr(database_manager, "DatabaseManager", ObservedDatabase)
     monkeypatch.setattr(
         startup_module.QMessageBox, "critical", lambda *a: pytest.fail(str(a))
     )
@@ -62,7 +64,7 @@ def test_startup_validation_is_responsive_and_preload_starts_after_ui_attach(
         assert len(ticks) >= 3
         assert set(ticks) == {owner}
         assert stages[0][0] == "validate" and stages[0][1] != owner
-        assert stages[1] == ("preload", owner)
+        assert stages[1] == ("attach", owner)
         assert database.conn.execute("SELECT 1").fetchone()[0] == 1
     finally:
         database.close()
@@ -93,11 +95,8 @@ def test_pending_credentials_promoted_only_after_validated_ui_connection(
                 raise OSError("injected attach failure")
             super().attach_prepared_connection()
 
-        def start_preload_item_cache(self):
-            pass
-
     monkeypatch.setattr(startup_module, "DB_PATH", str(path))
-    monkeypatch.setattr(startup_module, "DatabaseManager", ObservedDatabase)
+    monkeypatch.setattr(database_manager, "DatabaseManager", ObservedDatabase)
     monkeypatch.setattr(
         startup_module,
         "run_authentication",

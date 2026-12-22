@@ -7,9 +7,12 @@ import pytest
 from PySide6.QtCore import QTimer
 
 from silverestimate.infrastructure.settings import SettingsKey, get_app_settings
+from silverestimate.persistence.database_manager import (
+    MaintenanceOutcome,
+    MaintenanceStatus,
+)
 from silverestimate.ui.maintenance_progress import MaintenanceProgressDialog
 from silverestimate.ui.settings_data_page import (
-    DataActionResult,
     DataManagementActions,
     DataManagementPage,
     SettingsDataController,
@@ -94,9 +97,7 @@ def test_backup_timestamp_changes_only_after_success(
         calls.append((path, threading.get_ident()))
         if not succeeded:
             raise OSError("disk full")
-        return SimpleNamespace(
-            status=SimpleNamespace(name="SUCCESS"), message="Validated", path=path
-        )
+        return MaintenanceOutcome(MaintenanceStatus.SUCCESS, "Validated", path)
 
     page = make_page(qtbot, SimpleNamespace(create_encrypted_backup=backup))
     module = "silverestimate.ui.settings_data_page"
@@ -122,16 +123,6 @@ def test_page_rejects_duplicate_maintenance(qtbot, settings_stub):
     result = page._run_maintenance(lambda: pytest.fail("must not run"), "Duplicate")
     assert not result.succeeded
     assert "already active" in result.message
-
-
-@pytest.mark.parametrize("status", [None, "ROLLED_BACK"])
-def test_controller_reports_only_a_confirmed_result_as_success(status):
-    outcome = SimpleNamespace(
-        status=status and SimpleNamespace(name=status), message="Failed"
-    )
-    result = SettingsDataController._maintenance_result(outcome, "backup")
-    assert isinstance(result, DataActionResult)
-    assert not result.succeeded
 
 
 def test_real_settings_backup_restore_round_trip(

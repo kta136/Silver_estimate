@@ -1,72 +1,18 @@
 import os
 import sys
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QLocale
+from PySide6.QtCore import QCoreApplication, QEvent, QLocale, QSettings
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-
-def _coerce_bool(value, default):
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "on"}
-    if value is None:
-        if isinstance(default, bool):
-            return default
-        return False
-    return bool(value)
-
-
-class _SettingsStub:
-    """In-memory replacement for QSettings during tests."""
-
-    class Status:
-        NoError = 0
-
-    _data = {}
-
-    def __init__(self, org="SilverEstimate", app="SilverEstimateApp"):
-        self._key = (org, app)
-        self._store = _SettingsStub._data.setdefault(self._key, {})
-
-    def value(self, key, default=None, type=None, **kwargs):  # noqa: A002 - signature mirrors QSettings
-        if "defaultValue" in kwargs and default is None:
-            default = kwargs["defaultValue"]
-        if "type" in kwargs and type is None:
-            type = kwargs["type"]
-        val = self._store.get(key, default)
-        if type is bool:
-            return _coerce_bool(val, default)
-        return val
-
-    def setValue(self, key, value):
-        self._store[key] = value
-
-    def remove(self, key):
-        self._store.pop(key, None)
-
-    def contains(self, key):
-        return key in self._store
-
-    def allKeys(self):
-        return list(self._store)
-
-    def status(self):
-        return 0
-
-    def sync(self):  # QSettings test double API
-        return True
-
-    @classmethod
-    def clear(cls):
-        cls._data.clear()
+from silverestimate.infrastructure.settings import ApplicationSettings  # noqa: E402
 
 
 class _CredentialStoreStub:
@@ -126,6 +72,20 @@ def isolate_credential_vault(monkeypatch):
     from tests.vault_support import TwinVault
 
     monkeypatch.setattr(credential_store, "vault", TwinVault())
+
+
+@pytest.fixture(autouse=True)
+def isolate_settings(monkeypatch, tmp_path_factory):
+    """Keep every test away from this PC's own application settings."""
+
+    @cache
+    def path():
+        return str(tmp_path_factory.mktemp("settings") / "settings.ini")
+
+    monkeypatch.setattr(
+        "silverestimate.infrastructure.settings.QSettings",
+        lambda *_args: QSettings(path(), QSettings.Format.IniFormat),
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -251,26 +211,23 @@ def qt_application_state(qt_app):
 
 
 @pytest.fixture()
-def settings_stub(monkeypatch):
-    _SettingsStub.clear()
+def make_settings(tmp_path_factory):
+    """Build separate real settings, each in its own temporary file."""
+
+    def make(values=None):
+        path = tmp_path_factory.mktemp("settings") / "settings.ini"
+        backend = QSettings(str(path), QSettings.Format.IniFormat)
+        for key, value in (values or {}).items():
+            backend.setValue(key, value)
+        return ApplicationSettings(backend, migrate=False)
+
+    return make
+
+
+@pytest.fixture()
+def settings_stub(monkeypatch, isolate_settings):
+    """Real settings in a temporary file, and credentials held in memory."""
     _CredentialStoreStub.reset()
-    monkeypatch.setattr(
-        "silverestimate.persistence.database_manager.QSettings",
-        _SettingsStub,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        "silverestimate.services.auth_service.QSettings", _SettingsStub, raising=False
-    )
-    monkeypatch.setattr(
-        "silverestimate.ui.estimate_entry.QSettings", _SettingsStub, raising=False
-    )
-    monkeypatch.setattr(
-        "silverestimate.infrastructure.logger.QSettings", _SettingsStub, raising=False
-    )
-    monkeypatch.setattr(
-        "silverestimate.infrastructure.settings.QSettings", _SettingsStub, raising=False
-    )
     monkeypatch.setattr(
         "silverestimate.security.credential_store.get_password_hash",
         _CredentialStoreStub.get_password_hash,
@@ -293,8 +250,7 @@ def settings_stub(monkeypatch):
         ),
         raising=False,
     )
-    yield _SettingsStub
-    _SettingsStub.clear()
+    yield
     _CredentialStoreStub.reset()
 
 

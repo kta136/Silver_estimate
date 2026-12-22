@@ -10,9 +10,8 @@ from dataclasses import replace
 from PySide6.QtCore import QDateTime, QLocale, QObject, QTimer
 
 from silverestimate.infrastructure.settings import (
+    ApplicationSettings,
     SettingsKey,
-    SettingsReader,
-    as_settings_reader,
     get_app_settings,
 )
 from silverestimate.services.dda_rate_fetcher import DdaRateSnapshot
@@ -33,7 +32,7 @@ class LiveRateController(QObject):
         status_callback: StatusCallback | None,
         logger: logging.Logger | None = None,
         stream_factory: Callable[..., DdaRateStream] = DdaRateStream,
-        settings_provider: Callable[[], SettingsReader] = get_app_settings,
+        settings_provider: Callable[[], ApplicationSettings] = get_app_settings,
         single_shot: Callable[[int, Callable[[], None]], None] = QTimer.singleShot,
     ) -> None:
         super().__init__(parent)
@@ -296,8 +295,9 @@ class LiveRateController(QObject):
 
     def _is_enabled(self) -> bool:
         try:
-            settings = as_settings_reader(self._settings_provider())
-            return settings.get_bool(SettingsKey.RATES_LIVE_ENABLED, True)
+            return self._settings_provider().get_bool(
+                SettingsKey.RATES_LIVE_ENABLED, True
+            )
         except Exception as exc:
             self._logger.debug("Using default DDA live-rate settings: %s", exc)
             return True

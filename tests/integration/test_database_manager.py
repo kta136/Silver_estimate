@@ -7,6 +7,7 @@ from silverestimate.persistence.database_manager import (
 from silverestimate.services.item_catalog_transfer import (
     export_item_catalog_rows,
     import_item_catalog,
+    load_item_catalog_rows_from_connection_factory,
 )
 from tests.factories import estimate_totals, regular_item, return_item, silver_bar_item
 
@@ -21,8 +22,7 @@ def test_database_manager_roundtrip(tmp_path, settings_stub):
         str(db_path), "test-password", device_secret=DEVICE_SECRET
     )
     try:
-        added = manager.items_repo.add_item("ITM001", "Sample Item", 92.5, "WT", 10.0)
-        assert added
+        manager.items_repo.add_item("ITM001", "Sample Item", 92.5, "WT", 10.0)
     finally:
         manager.close()
 
@@ -37,9 +37,6 @@ def test_database_manager_roundtrip(tmp_path, settings_stub):
         assert row["name"] == "Sample Item"
     finally:
         reopened.close()
-
-    for store in settings_stub._data.values():
-        assert "security/last_temp_db_path" not in store
 
 
 def test_database_manager_persists_estimates(tmp_path, settings_stub):
@@ -96,15 +93,14 @@ def test_database_manager_persists_estimates(tmp_path, settings_stub):
         net_wage=162.0,
         note="Persist test",
     )
-    saved = manager.estimates_repo.save_estimate_atomic(
+    manager.estimates_repo.save_estimate_atomic(
         voucher_no=voucher,
         date="2025-04-01",
         silver_rate=70000.0,
         regular_items=[regular_payload],
         return_items=[return_payload, bar_payload],
         totals=totals,
-    ).success
-    assert saved
+    )
     manager.close()
 
     reopened = DatabaseManager(
@@ -169,11 +165,14 @@ def test_database_manager_item_catalog_backup_roundtrip(
 
     source = DatabaseManager(str(db_path), "test-password", device_secret=DEVICE_SECRET)
     try:
-        assert source.items_repo.add_item(
+        source.items_repo.add_item(
             "ITM001", "Original", 92.5, "WT", 10.0, tunch="91.25 + loss"
         )
-        assert source.items_repo.add_item("ITM002", "Second", 80.0, "P", 5.0)
-        exported = export_item_catalog_rows(source.get_all_items(), str(backup_path))
+        source.items_repo.add_item("ITM002", "Second", 80.0, "P", 5.0)
+        exported = export_item_catalog_rows(
+            load_item_catalog_rows_from_connection_factory(source.open_read_connection),
+            str(backup_path),
+        )
         assert exported == 2
     finally:
         source.close()
@@ -183,8 +182,8 @@ def test_database_manager_item_catalog_backup_roundtrip(
         str(target_path), "test-password", device_secret=DEVICE_SECRET
     )
     try:
-        assert target.items_repo.add_item("ITM001", "Old Name", 70.0, "WT", 1.0)
-        assert target.items_repo.add_item("LOCAL01", "Local Only", 75.0, "WT", 3.0)
+        target.items_repo.add_item("ITM001", "Old Name", 70.0, "WT", 1.0)
+        target.items_repo.add_item("LOCAL01", "Local Only", 75.0, "WT", 3.0)
 
         summary = import_item_catalog(
             target,

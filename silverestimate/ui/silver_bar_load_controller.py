@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable
 
 from PySide6.QtCore import QTimer
 
-from silverestimate.domain.silver_bar_workspace import (
-    BarWeightCursor,
-    normalize_weight_prefix,
-)
+from silverestimate.domain.silver_bar_workspace import normalize_weight_prefix
 from silverestimate.infrastructure.latest_request_runner import LatestRequestRunner
 from silverestimate.persistence.silver_bar_query_repository import (
     SilverBarsSnapshotRepository,
 )
+
+from .display_formatting import count_label
 
 if TYPE_CHECKING:
     from .silver_bar_management import SilverBarWidget
@@ -26,16 +24,12 @@ SHOWING_BARS_PLACEHOLDER = "Showing all bars. Type a weight, e.g. 40"
 HIDDEN_BARS_PLACEHOLDER = "Bars hidden. Type a weight, or press Ctrl+F"
 
 
-@dataclass(frozen=True)
-class _SearchRequest:
-    factory: Callable
-    prefix: str
-    cursor: BarWeightCursor | None = None
-
-
-def _search(request: _SearchRequest, cancel: threading.Event):
-    repo = SilverBarsSnapshotRepository(request.factory, cancel_event=cancel)
-    return request, repo.search_weight_prefix(request.prefix, cursor=request.cursor)
+def _search(
+    request: tuple[Callable, str], cancel: threading.Event
+) -> tuple[str, list[dict[str, Any]]]:
+    factory, prefix = request
+    repo = SilverBarsSnapshotRepository(factory, cancel_event=cancel)
+    return prefix, repo.search_weight_prefix(prefix)
 
 
 def _load_list(request: tuple[Callable, int], cancel: threading.Event):
@@ -64,11 +58,9 @@ class SilverBarLoadController:
         self.dismissed = True
         self.announce_results = True
         self.ready_prefix: str | None = None
-        self.cursor: BarWeightCursor | None = None
         self.pending_add = False
         self.loading = False
         self.shutdown_called = False
-        self.advance_on_page = False
 
     def cancel_search(self, *, dismiss: bool = True) -> None:
         self.timer.stop()
@@ -76,8 +68,6 @@ class SilverBarLoadController:
         self.ready_prefix = None
         self.pending_add = False
         self.loading = False
-        self.cursor = None
-        self.advance_on_page = False
         self.dismissed = dismiss
         self.host.suggestions_panel.hide()
         self.host.set_available_count("")
@@ -113,23 +103,19 @@ class SilverBarLoadController:
             )
         self.timer.start()
 
-    def search(self, *, append: bool = False) -> None:
+    def search(self) -> None:
         if (
             self.shutdown_called
             or self.prefix is None
             or self.dismissed
             or not self.host.editable
-            or (append and (self.loading or self.cursor is None))
         ):
             return
         self.timer.stop()
         self.loading = True
-        request = _SearchRequest(
-            self.host.db_manager.open_read_connection,
-            self.prefix,
-            self.cursor if append else None,
+        self.search_runner.submit(
+            (self.host.db_manager.open_read_connection, self.prefix)
         )
-        self.search_runner.submit(request)
 
     def enter(self) -> None:
         if self.prefix is None or self.dismissed or not self.host.editable:
@@ -152,37 +138,23 @@ class SilverBarLoadController:
             or not self.host.editable
         ):
             return
-        request, page = value
-        if request.prefix != self.prefix:
+        prefix, bars = value
+        if prefix != self.prefix:
             return
         self.loading = False
-        self.ready_prefix = request.prefix
-        self.cursor = page.next_cursor
-        old_count = self.host.suggestions_model.rowCount()
-        if request.cursor is None:
-            self.host.suggestions_model.set_rows(list(page.items))
-            target = 0
-        else:
-            self.host.suggestions_model.append_rows(list(page.items))
-            target = old_count if self.advance_on_page else max(0, old_count - 1)
-        self.advance_on_page = False
-        count = self.host.suggestions_model.rowCount()
-        self.host.position_suggestions()
+        self.ready_prefix = prefix
+        self.host.suggestions_model.set_rows(bars)
+        count = len(bars)
         self.host.suggestions_panel.setVisible(count > 0)
-        noun = "matching" if request.prefix else "available"
-        shown = f"{count}{'+' if page.has_more else ''}"
-        if request.prefix:
-            counted = f"{shown} {'match' if count == 1 else 'matches'}"
+        noun = "matching" if prefix else "available"
+        if prefix:
+            counted = count_label(count, "match", "matches")
         else:
-            counted = f"{shown} available"
+            counted = f"{count} available"
         self.host.set_available_count(counted if count else "")
-        self.host.suggestions_hint.setText(
-            "↑ ↓ choose    Enter add to list    Esc clear"
-            + ("    ↓ at the end loads more" if page.has_more else "")
-        )
-        if not count and request.prefix:
+        if not count and prefix:
             self.host.set_available_message(
-                f"No available bar starts with {request.prefix}",
+                f"No available bar starts with {prefix}",
                 "Bars already in a list or issued are not shown here. "
                 "Look them up in History if you need them.",
                 actions=True,
@@ -194,19 +166,19 @@ class SilverBarLoadController:
                 "when estimates with silver bars are saved.",
             )
         if count:
-            self.host.suggestions_table.selectRow(min(target, count - 1))
+            self.host.suggestions_table.selectRow(0)
             self.host.suggestions_table.scrollTo(
                 self.host.suggestions_table.currentIndex()
             )
             if self.announce_results:
                 self.host.set_status(
-                    f"{shown} {noun} {'bar' if count == 1 else 'bars'} · "
+                    f"{count} {noun} {'bar' if count == 1 else 'bars'} · "
                     "Enter adds the highlighted bar."
                 )
         elif self.announce_results or not self.host.status_label.property("error"):
             self.host.set_status(
                 "No available bars match this weight. Try different digits."
-                if request.prefix
+                if prefix
                 else "No available bars."
             )
         if self.pending_add:
@@ -232,10 +204,6 @@ class SilverBarLoadController:
             return
         row = self.host.suggestions_table.currentIndex().row()
         count = self.host.suggestions_model.rowCount()
-        if step > 0 and row == count - 1 and self.cursor is not None:
-            self.advance_on_page = True
-            self.search(append=True)
-            return
         self.host.suggestions_table.selectRow(max(0, min(count - 1, row + step)))
         self.host.suggestions_table.scrollTo(self.host.suggestions_table.currentIndex())
 

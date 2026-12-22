@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from silverestimate.persistence.errors import StorageError
 from silverestimate.ui.models import ItemSelectionRecord, ItemSelectionTableModel
 from silverestimate.ui.models.item_master_table_model import WAGE_TYPE_LABELS
 from silverestimate.ui.modern_components import polish_dense_table
@@ -28,6 +29,7 @@ class ItemSelectionDialog(QDialog):
     """Dialog for selecting an item when code is invalid or ambiguous."""
 
     MAX_VISIBLE_RESULTS = 500
+    NO_MATCHES = "No matches found. Try fewer letters or check code spelling."
 
     def __init__(self, db_manager, search_term, parent=None):
         super().__init__(parent)
@@ -35,7 +37,6 @@ class ItemSelectionDialog(QDialog):
         self.search_term = (search_term or "").strip()
         self._filtered_items: list[ItemSelectionRecord] = []
         self._results_truncated = False
-        self._search_provider = self._selection_search_provider()
 
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
@@ -229,9 +230,7 @@ class ItemSelectionDialog(QDialog):
 
         root.addLayout(content_layout, 1)
 
-        self.empty_label = QLabel(
-            "No matches found. Try fewer letters or check code spelling."
-        )
+        self.empty_label = QLabel(self.NO_MATCHES)
         self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_label.setObjectName("ItemSelectionEmptyLabel")
         self.empty_label.hide()
@@ -284,14 +283,6 @@ class ItemSelectionDialog(QDialog):
         self.search_edit.clear()
         self._focus_search()
 
-    def _selection_search_provider(self):
-        provider = getattr(self.db_manager, "search_items_for_selection", None)
-        if callable(provider):
-            return provider
-        raise AttributeError(
-            "db_manager must implement search_items_for_selection(search_term, limit=...)"
-        )
-
     @staticmethod
     def _coerce_item_record(payload) -> ItemSelectionRecord | None:
         data = dict(payload) if not isinstance(payload, dict) else dict(payload)
@@ -326,27 +317,20 @@ class ItemSelectionDialog(QDialog):
         self._filter_timer.start(150)
 
     def _apply_filter_now(self) -> None:
-        self._filtered_items, self._results_truncated = self._ranked_items_from_db(
-            self.search_edit.text(),
-            self._search_provider,
-        )
+        try:
+            rows, self._results_truncated = self.db_manager.search_items_for_selection(
+                self.search_edit.text(), limit=self.MAX_VISIBLE_RESULTS
+            )
+            self.empty_label.setText(self.NO_MATCHES)
+        except StorageError as exc:
+            rows, self._results_truncated = [], False
+            self.empty_label.setText(str(exc))
+        self._filtered_items = [
+            record
+            for row in rows
+            if (record := self._coerce_item_record(row)) is not None
+        ]
         self._render_results()
-
-    def _ranked_items_from_db(
-        self, text: str, provider
-    ) -> tuple[list[ItemSelectionRecord], bool]:
-        rows, truncated = provider(
-            text,
-            limit=self.MAX_VISIBLE_RESULTS,
-        )
-
-        records: list[ItemSelectionRecord] = []
-        for row in rows or []:
-            record = self._coerce_item_record(row)
-            if record is None:
-                continue
-            records.append(record)
-        return records, bool(truncated)
 
     def _render_results(self) -> None:
         table = self.items_table

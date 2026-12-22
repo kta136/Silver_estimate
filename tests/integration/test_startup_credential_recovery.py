@@ -49,7 +49,7 @@ def shop(tmp_path, monkeypatch, settings_stub, qt_app):
     database = DatabaseManager(
         str(path), OLD, device_secret=credential_store.create_device_binding_secret()
     )
-    assert database.add_item("A", "Kept item", 90.0, "WT", 1.0)
+    database.add_item("A", "Kept item", 90.0, "WT", 1.0)
     database.create_encrypted_backup(folder / "shop.sedbbackup")
     for kind, value in {
         "main": hashes[OLD],

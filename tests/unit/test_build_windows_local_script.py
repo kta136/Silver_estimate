@@ -3,7 +3,6 @@ from __future__ import annotations
 import configparser
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -17,42 +16,88 @@ LAUNCHER = Path(__file__).resolve().parents[2] / "scripts" / "build_windows_loca
 DEPLOY_SPEC = Path(__file__).resolve().parents[2] / "pysidedeploy.spec"
 
 
-def test_local_build_requires_locked_uv_environment():
-    source = SCRIPT.read_text(encoding="utf-8")
-
-    assert "uv is required for a locked release build" in source
-    assert "uv.Source sync --extra dev --python $pythonPin --locked" in source
-    assert "pip install" not in source
-
-
-def test_local_build_validates_onefile_before_versioning():
-    source = SCRIPT.read_text(encoding="utf-8")
-
-    onefile_build = source.index('-mode "onefile"')
-    native_validate = source.index(
-        "Invoke-NativeOnefileValidation -dumpbinExe $dumpbinExe -artifact $baseExe"
+def _run_powershell(script: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+    """Run a script for this one process as the build launcher does."""
+    return subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+            *arguments,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
-    versioned_copy = source.index(
-        "Copy-Item -LiteralPath $baseExe -Destination $versionedExe"
+
+
+def _script_functions(first: str, last: str) -> str:
+    """Real build functions, from ``first`` up to but not including ``last``."""
+    source = SCRIPT.read_text(encoding="utf-8")
+    return source[source.index(f"function {first}") : source.index(last)]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows build dependencies")
+def test_the_build_installs_only_the_locked_packages(tmp_path):
+    fake_uv = tmp_path / "uv.cmd"
+    fake_uv.write_text(f'@echo %*> "{tmp_path / "uv arguments.txt"}"\n')
+    script = tmp_path / "sync.ps1"
+    script.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        f"$env:PATH = '{tmp_path};' + $env:PATH\n"
+        f"$repoRoot = '{tmp_path}'\n$pythonPin = '3.14.7'\n"
+        + _script_functions("Get-PythonVersion", "function Get-PySideDeploy")
+        + "\nSync-ProjectDependencies\n",
+        encoding="utf-8",
     )
 
-    assert onefile_build < native_validate < versioned_copy
+    result = _run_powershell(script)
+
+    arguments = (tmp_path / "uv arguments.txt").read_text().split()
+    assert arguments == ["sync", "--extra", "dev", "--python", "3.14.7", "--locked"]
+    # The fake made no environment, and the build must not go on without one.
+    assert result.returncode != 0
+    assert "did not produce the pinned Python" in result.stderr
 
 
-def test_local_build_prints_hashes():
-    source = SCRIPT.read_text(encoding="utf-8")
+@pytest.mark.skipif(os.name != "nt", reason="Windows loader check")
+@pytest.mark.parametrize(
+    ("libraries", "refusal"),
+    [
+        (["KERNEL32.dll", "SHELL32.dll"], ""),
+        (
+            ["KERNEL32.dll", "SHELL32.dll", "VCRUNTIME140.dll"],
+            "non-system startup dependencies",
+        ),
+        (["KERNEL32.dll"], "missing expected dependency"),
+    ],
+    ids=["system-only", "needs-another", "incomplete"],
+)
+def test_the_loader_may_only_need_windows_itself(tmp_path, libraries, refusal):
+    fake_dumpbin = tmp_path / "dumpbin.cmd"
+    fake_dumpbin.write_text(
+        "@echo off\n" + "".join(f"echo     {name}\n" for name in libraries)
+    )
+    script = tmp_path / "loader.ps1"
+    script.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        + _script_functions("Invoke-NativeOnefileValidation", "if ($env:OS")
+        + f"\nInvoke-NativeOnefileValidation -dumpbinExe '{fake_dumpbin}' "
+        "-artifact 'app.exe'\n",
+        encoding="utf-8",
+    )
 
-    assert "function Get-Sha256" in source
-    assert "Get-FileHash" not in source
-    assert "Executable SHA-256:" in source
+    result = _run_powershell(script)
 
-
-def test_local_build_rejects_external_onefile_runtime_dependencies():
-    source = SCRIPT.read_text(encoding="utf-8")
-
-    assert "function Invoke-NativeOnefileValidation" in source
-    assert '@("kernel32.dll", "shell32.dll")' in source
-    assert "One-file loader has non-system startup dependencies" in source
+    if refusal:
+        assert result.returncode != 0
+        assert refusal in " ".join(result.stderr.split())
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows command launcher")
@@ -78,13 +123,6 @@ def test_local_build_launcher_supports_workspace_paths_with_spaces(tmp_path):
     assert marker.read_text(encoding="ascii").strip() == "ok"
 
 
-def test_deploy_spec_uses_msvc_for_a_self_contained_loader():
-    source = DEPLOY_SPEC.read_text(encoding="utf-8")
-
-    assert "--msvc=latest" in source
-    assert "--zig" not in source
-
-
 def test_compiler_pin_matches_manifest_deploy_and_build_entrypoints():
     root = SCRIPT.parents[1]
     manifest = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
@@ -102,12 +140,9 @@ def test_compiler_pin_matches_manifest_deploy_and_build_entrypoints():
 @pytest.mark.skipif(os.name != "nt", reason="Windows build interpreter guard")
 def test_local_build_rejects_a_different_python_patch(tmp_path):
     # Run the real interpreter guard without invoking the build or syncing packages.
-    source = SCRIPT.read_text(encoding="utf-8")
-    functions = source[
-        source.index("function Get-PythonVersion") : source.index(
-            "function Sync-ProjectDependencies"
-        )
-    ]
+    functions = _script_functions(
+        "Get-PythonVersion", "function Sync-ProjectDependencies"
+    )
     script = tmp_path / "check exact interpreter.ps1"
     actual_version = ".".join(map(str, sys.version_info[:3]))
     different_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro + 1}"
@@ -121,22 +156,8 @@ def test_local_build_rejects_a_different_python_patch(tmp_path):
         + f"if (Test-PythonForBuild '{quoted_python}') {{ throw 'Wrong patch accepted' }}\n",
         encoding="utf-8",
     )
-    subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script)],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-
-
-def test_local_build_uses_project_pin_instead_of_launcher_or_registry():
-    source = SCRIPT.read_text(encoding="utf-8")
-    pin = (SCRIPT.parents[1] / ".python-version").read_text().strip()
-    assert re.fullmatch(r"\d+\.\d+\.\d+", pin)
-    assert "Get-Content -LiteralPath $pythonPinPath -Raw" in source
-    assert "Find-WindowsPython" not in source
-    assert "Get-Python314FromRegistry" not in source
+    result = _run_powershell(script)
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows build orchestration")
@@ -188,25 +209,14 @@ function Invoke-NativeOnefileValidation {
     source = source.replace(marker, mocks + "\n" + marker, 1)
     script = scripts / SCRIPT.name
     script.write_text(source, encoding="utf-8")
-    result = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-File",
-            str(script),
-            *arguments,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    result = _run_powershell(script, *arguments)
     assert (result.returncode != 0) == fail_validation, result.stdout + result.stderr
     config = configparser.ConfigParser(interpolation=None)
     config.read(root / "used.spec", encoding="utf-8")
     flags = config["nuitka"]["extra_args"].split()
     assert ("--lto=no" in flags) == (profile == "fast")
     assert "--file-version=4.0" in flags
+    assert "--msvc=latest" in flags
     assert (root / DEPLOY_SPEC.name).read_bytes() == DEPLOY_SPEC.read_bytes()
     assert not (root / ".pysidedeploy-local-onefile.spec").exists()
     checks = (root / "checks.txt").read_text().splitlines()

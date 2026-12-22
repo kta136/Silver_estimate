@@ -1,6 +1,8 @@
+import pytest
 from PySide6.QtCore import Qt
 
 from silverestimate.ui.models import HistorySilverBarsTableModel
+from silverestimate.ui.models.silver_bar_history_models import SilverBarHistoryModel
 
 
 def test_history_silver_bar_model_formats_dates_and_counts_rows(qt_app):
@@ -17,26 +19,29 @@ def test_history_silver_bar_model_formats_dates_and_counts_rows(qt_app):
                 "status": "In Stock",
             },
             {"bar_id": 2, "weight": 9.0, "fine_weight": 8.82},
-        ],
-        total_count=7,
+        ]
     )
 
     assert model.rowCount() == 2
-    assert model.total_count() == 7
     date_index = model.index(0, 7)
     assert model.data(date_index, Qt.ItemDataRole.DisplayRole) == "15/02/2026"
     assert model.data(date_index, Qt.ItemDataRole.ToolTipRole) == "2026-02-15 10:00:00"
 
 
-def test_history_silver_bar_model_clear_rows_resets_counts(qt_app):
+@pytest.mark.parametrize(
+    "model_class", [HistorySilverBarsTableModel, SilverBarHistoryModel]
+)
+def test_bar_dates_sort_chronologically_across_month_boundary(qt_app, model_class):
     del qt_app
-    model = HistorySilverBarsTableModel()
-    model.set_rows([{"bar_id": 1, "weight": 10.5}], total_count=3)
-
-    model.clear_rows()
-
-    assert model.rowCount() == 0
-    assert model.total_count() == 0
+    model = model_class()
+    model.set_rows(
+        [
+            {"bar_id": 1, "date_added": "2026-01-31"},
+            {"bar_id": 2, "date_added": "2026-02-01"},
+        ]
+    )
+    model.sort(7)
+    assert [model.bar_id_at(row) for row in range(2)] == [1, 2]
 
 
 def test_history_silver_bar_model_sorts_by_voucher_only(qt_app):

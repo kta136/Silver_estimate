@@ -2,6 +2,9 @@ import contextlib
 import logging
 import sqlite3
 
+import pytest
+
+from silverestimate.persistence.errors import RefusedError
 from silverestimate.persistence.items_repository import ItemsRepository
 
 
@@ -11,7 +14,6 @@ class _DbStub:
         self.conn.row_factory = sqlite3.Row
         self.cursor = self.conn.cursor()
         self.logger = logging.getLogger("items-repo-test")
-        self.item_cache_controller = None
         self.cursor.execute("""
             CREATE TABLE items (
                 code TEXT PRIMARY KEY,
@@ -38,7 +40,8 @@ def test_add_item_rejects_invalid_purity():
     try:
         repo = ItemsRepository(db)
 
-        assert not repo.add_item("BAD1", "Bad", -0.01, "WT", 10.0)
+        with pytest.raises(RefusedError):
+            repo.add_item("BAD1", "Bad", -0.01, "WT", 10.0)
         db.cursor.execute("SELECT COUNT(*) AS c FROM items")
         assert db.cursor.fetchone()["c"] == 0
     finally:
@@ -49,9 +52,10 @@ def test_update_item_rejects_negative_wage_rate():
     db = _DbStub()
     try:
         repo = ItemsRepository(db)
-        assert repo.add_item("OK1", "Valid", 95.0, "WT", 10.0)
+        repo.add_item("OK1", "Valid", 95.0, "WT", 10.0)
 
-        assert not repo.update_item("OK1", "Still Valid", 95.0, "WT", -1.0)
+        with pytest.raises(RefusedError):
+            repo.update_item("OK1", "Still Valid", 95.0, "WT", -1.0)
         db.cursor.execute("SELECT wage_rate FROM items WHERE code = 'OK1'")
         assert db.cursor.fetchone()["wage_rate"] == 10.0
     finally:
@@ -62,10 +66,10 @@ def test_add_and_update_preserve_purity_and_tunch_above_100():
     db = _DbStub()
     try:
         repo = ItemsRepository(db)
-        assert repo.add_item("HIGH", "High Tunch", 125.5, "WT", 10, tunch="125.50%")
+        repo.add_item("HIGH", "High Tunch", 125.5, "WT", 10, tunch="125.50%")
         assert repo.get_item_by_code("HIGH")["purity"] == 125.5
         assert repo.get_item_by_code("HIGH")["tunch"] == "125.50%"
-        assert repo.update_item("HIGH", "High Tunch", 250.25, "WT", 10, tunch="250.25%")
+        repo.update_item("HIGH", "High Tunch", 250.25, "WT", 10, tunch="250.25%")
         assert repo.get_item_by_code("HIGH")["purity"] == 250.25
         assert repo.get_item_by_code("HIGH")["tunch"] == "250.25%"
     finally:
@@ -77,9 +81,9 @@ def test_tunch_is_optional_text_and_normalizes_non_string_inputs():
     try:
         repo = ItemsRepository(db)
 
-        assert repo.add_item("BLANK", "Blank", 95.0, "WT", 10.0)
-        assert repo.add_item("TEXT", "Text", 95.0, "WT", 10.0, tunch=" 92 + loss ")
-        assert repo.add_item("ZERO", "Zero", 95.0, "WT", 10.0, tunch=0)
+        repo.add_item("BLANK", "Blank", 95.0, "WT", 10.0)
+        repo.add_item("TEXT", "Text", 95.0, "WT", 10.0, tunch=" 92 + loss ")
+        repo.add_item("ZERO", "Zero", 95.0, "WT", 10.0, tunch=0)
 
         assert repo.get_item_by_code("BLANK")["tunch"] is None
         assert repo.get_item_by_code("TEXT")["tunch"] == "92 + loss"

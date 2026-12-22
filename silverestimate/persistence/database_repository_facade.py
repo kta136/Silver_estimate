@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
 
 from silverestimate.domain.voucher_deletion import (
     VoucherDeletionPreview,
@@ -11,7 +12,6 @@ from silverestimate.domain.voucher_deletion import (
 )
 
 if TYPE_CHECKING:
-    from silverestimate.infrastructure.item_cache import ItemCacheController
     from silverestimate.persistence.estimates_repository import EstimatesRepository
     from silverestimate.persistence.items_repository import ItemsRepository
     from silverestimate.persistence.silver_bar_command_repository import (
@@ -26,9 +26,7 @@ class DatabaseRepositoryFacadeMixin:
     """Expose repository operations through the public DatabaseManager API."""
 
     if TYPE_CHECKING:
-        _item_cache_controller: ItemCacheController | None
         database_path: str
-        last_error: str | None
 
         @property
         def items_repo(self) -> ItemsRepository: ...
@@ -48,28 +46,8 @@ class DatabaseRepositoryFacadeMixin:
     def get_items_by_codes(self, codes):
         return self.items_repo.get_items_by_codes(codes)
 
-    def start_preload_item_cache(self):
-        """Warm up the item cache off the UI thread using a separate connection."""
-        controller = getattr(self, "_item_cache_controller", None)
-        if not controller:
-            return
-        controller.start_preload(getattr(self, "open_read_connection", None))
-
-    def search_items(self, search_term):
-        return self.items_repo.search_items(search_term)
-
-    def search_items_page(self, search_term, *, cursor=None, limit=1000):
-        return self.items_repo.search_items_page(
-            search_term,
-            cursor=cursor,
-            limit=limit,
-        )
-
     def search_items_for_selection(self, search_term, limit=500):
         return self.items_repo.search_items_for_selection(search_term, limit=limit)
-
-    def get_all_items(self):
-        return self.items_repo.get_all_items()
 
     def add_item(self, code, name, purity, wage_type, wage_rate, tunch=None):
         if tunch is None:
@@ -85,7 +63,9 @@ class DatabaseRepositoryFacadeMixin:
             code, name, purity, wage_type, wage_rate, tunch=tunch
         )
 
-    def upsert_item_catalog(self, items, *, replace_existing=False):
+    def upsert_item_catalog(
+        self, items: Iterable[dict[str, Any]], *, replace_existing: bool = False
+    ) -> dict[str, int]:
         return self.items_repo.upsert_item_catalog(
             items, replace_existing=replace_existing
         )
@@ -95,23 +75,6 @@ class DatabaseRepositoryFacadeMixin:
 
     def get_estimate_by_voucher(self, voucher_no):
         return self.estimates_repo.get_estimate_by_voucher(voucher_no)
-
-    def get_estimate_history_page(
-        self,
-        *,
-        date_from=None,
-        date_to=None,
-        voucher_search=None,
-        cursor=None,
-        limit=500,
-    ):
-        return self.estimates_repo.get_estimate_history_page(
-            date_from=date_from,
-            date_to=date_to,
-            voucher_search=voucher_search,
-            cursor=cursor,
-            limit=limit,
-        )
 
     def get_first_estimate_date(self):
         return self.estimates_repo.get_first_estimate_date()

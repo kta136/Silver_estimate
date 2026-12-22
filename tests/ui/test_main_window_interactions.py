@@ -9,6 +9,7 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QAction
 
 from silverestimate.infrastructure.app_constants import APP_TITLE
+from silverestimate.persistence.errors import StorageError
 from silverestimate.ui.estimate_entry_logic.constants import (
     COL_CODE,
     COL_FINE_WT,
@@ -205,22 +206,18 @@ class FakeDbManager:
         }
     )
     generate_calls: int = 0
-    preload_started: bool = False
     closed: bool = False
-
-    def __post_init__(self) -> None:
-        self.item_cache_controller = None
+    number_problem: str | None = None
 
     # --- Lifecycle -------------------------------------------------
-    def start_preload_item_cache(self) -> None:
-        self.preload_started = True
-
     def close(self) -> None:
         self.closed = True
 
     # --- Estimate workflow ----------------------------------------
     def generate_voucher_no(self) -> str:
         self.generate_calls += 1
+        if self.number_problem:
+            raise StorageError(self.number_problem)
         return f"TST{self.generate_calls:03d}"
 
     def get_item_by_code(self, code: str) -> Optional[Dict[str, Any]]:
@@ -229,20 +226,7 @@ class FakeDbManager:
     def get_estimate_by_voucher(self, voucher_no: str) -> Optional[Dict[str, Any]]:
         return None
 
-    def delete_single_estimate(self, voucher_no: str) -> bool:
-        return True
-
-    def delete_all_estimates(self) -> bool:
-        return True
-
-    def drop_tables(self) -> bool:
-        return True
-
-    def setup_database(self) -> bool:
-        return True
-
-    @property
-    def last_error(self) -> Optional[str]:
+    def delete_single_estimate(self, voucher_no: str) -> None:
         return None
 
 
@@ -276,8 +260,11 @@ class StubLiveRateController:
 
 
 @pytest.fixture
-def main_window_fixture(qtbot, qt_app, settings_stub, monkeypatch):
-    """Create a MainWindow instance with test doubles injected."""
+def main_window_fixture(qtbot, qt_app, settings_stub, monkeypatch, request):
+    """Create a MainWindow instance with test doubles injected.
+
+    A parameter says why the next voucher number cannot be read.
+    """
     previous_quit_on_close = qt_app.quitOnLastWindowClosed()
     qt_app.setQuitOnLastWindowClosed(False)
     StubLiveRateController.instances.clear()
@@ -299,7 +286,7 @@ def main_window_fixture(qtbot, qt_app, settings_stub, monkeypatch):
         lambda self: True,
     )
 
-    db = FakeDbManager()
+    db = FakeDbManager(number_problem=getattr(request, "param", None))
     logger = logging.getLogger("test.mainwindow")
     window = MainWindow(db_manager=db, logger=logger)
     qtbot.addWidget(window)
@@ -395,7 +382,6 @@ def test_main_window_startup_sets_up_estimate_view(main_window_fixture, qt_app, 
 
     # Startup side effects.
     assert db.generate_calls == 1  # Voucher generated for initial form.
-    assert db.preload_started is False
     assert live_rate.initialize_called is True
 
     # Main navigation wired (menu action created by controller).
@@ -572,6 +558,20 @@ def test_saved_and_deleted_outcomes_are_shown_in_a_toast(main_window_fixture, qt
     # Routine progress is not turned into a toast.
     window.estimate_widget._status("Preparing print preview...", 2000)
     assert toast.text() == "Estimate '7' saved successfully."
+    window.close()
+
+
+@pytest.mark.parametrize(
+    "main_window_fixture", ["Could not find the next number"], indirect=True
+)
+def test_a_missing_first_number_is_explained_at_start(main_window_fixture, qtbot):
+    window = main_window_fixture["window"]
+    window.show()
+
+    qtbot.waitUntil(lambda: getattr(window, "status_toast", None) is not None)
+    assert window.estimate_widget.voucher_edit.text() == ""
+    assert window.status_toast.isVisible()
+    assert window.status_toast.text() == "Could not find the next number"
     window.close()
 
 

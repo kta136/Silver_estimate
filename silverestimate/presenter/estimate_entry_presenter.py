@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping as MappingABC
-from typing import TYPE_CHECKING, Dict, Iterable, Mapping, Optional, Protocol, Sequence
+from typing import TYPE_CHECKING, Dict, Mapping, Optional, Protocol, Sequence
 
 from silverestimate.domain.estimate_entry import (
     LoadedEstimate as LoadedEstimate,
@@ -17,6 +16,7 @@ from silverestimate.domain.estimate_entry import (
 from silverestimate.domain.estimate_entry import (
     SavePayload as SavePayload,
 )
+from silverestimate.persistence.errors import StorageError
 
 if TYPE_CHECKING:
     from silverestimate.persistence.database_manager import DatabaseManager
@@ -54,8 +54,13 @@ class EstimateEntryPresenter:
         self._db = database
 
     def generate_voucher(self, *, silent: bool = False) -> str:
-        """Take the next voucher number from the database and show it."""
-        voucher_no: str = self._db.generate_voucher_no()
+        """Show the next voucher number, or no number when it cannot be read."""
+        try:
+            voucher_no = str(self._db.generate_voucher_no())
+        except StorageError as exc:
+            self._view.set_voucher_number("")
+            self._view.show_status(str(exc), 6000, "error")
+            return ""
         self._view.set_voucher_number(voucher_no)
         if not silent:
             self._view.show_status(f"Generated new voucher: {voucher_no}", 2500)
@@ -153,13 +158,16 @@ class EstimateEntryPresenter:
             )
 
     def handle_item_code(self, row_index: int, code: str) -> bool:
-        """Resolve an item code for the specified row, populating the view."""
+        """Fill the row from the item with this code, or from the one chosen instead.
+
+        A failed lookup raises StorageError: that is not an unknown code.
+        """
         normalized = (code or "").strip().upper()
         if not normalized:
             self._view.show_status("Enter item code first", 1500)
             return False
 
-        item = self._fetch_item(normalized)
+        item = self._db.get_item_by_code(normalized)
         if item:
             self._view.populate_row(row_index, item)
             self._view.show_status(f"Item '{normalized}' loaded.", 2000)
@@ -194,12 +202,6 @@ class EstimateEntryPresenter:
                 original_voucher_no=payload.original_voucher_no,
                 draft_token=payload.draft_token,
             )
-            if not result.success:
-                return SaveOutcome(
-                    success=False,
-                    message=f"Failed to save estimate '{payload.voucher_no}'.",
-                    error_detail=result.error_detail,
-                )
 
             def bars(count: int, kind: str = "silver bar") -> str:
                 return f"{count} {kind}" if count == 1 else f"{count} {kind}s"
@@ -221,6 +223,12 @@ class EstimateEntryPresenter:
                 success=True,
                 message=message,
                 bars_added=result.bars_added,
+            )
+        except StorageError as exc:
+            return SaveOutcome(
+                success=False,
+                message=f"Failed to save estimate '{payload.voucher_no}'.",
+                error_detail=str(exc),
             )
         except Exception as exc:
             return SaveOutcome(
@@ -265,16 +273,10 @@ class EstimateEntryPresenter:
         ]
         if not unresolved_codes:
             return {}
-        rows = self._fetch_items_by_codes(unresolved_codes)
-        resolved: dict[str, str] = {}
-        for code, row in dict(rows or {}).items():
-            normalized_code = str(code or "").strip().upper()
-            if not normalized_code:
-                continue
-            resolved[normalized_code] = self._normalize_wage_type(
-                (row or {}).get("wage_type")
-            )
-        return resolved
+        return {
+            code: self._normalize_wage_type(row.get("wage_type"))
+            for code, row in self._db.get_items_by_codes(unresolved_codes).items()
+        }
 
     @classmethod
     def _resolve_loaded_wage_type(
@@ -296,26 +298,6 @@ class EstimateEntryPresenter:
             return cls._normalize_wage_type(normalized)
         return None
 
-    def delete_estimate(self, voucher_no: str) -> bool:
-        """Delete an estimate by voucher number."""
-        try:
-            return bool(self._db.delete_single_estimate(voucher_no))
-        except Exception:
-            return False
-
-    def _fetch_item(self, code: str) -> Optional[Mapping[str, object]]:
-        """Look up one catalog item; a failed lookup counts as not found."""
-        try:
-            item: Optional[Mapping[str, object]] = self._db.get_item_by_code(code)
-        except Exception:
-            return None
-        return item
-
-    def _fetch_items_by_codes(
-        self, codes: Iterable[str]
-    ) -> Mapping[str, Mapping[str, object]]:
-        try:
-            rows = self._db.get_items_by_codes(codes)
-        except Exception:
-            return {}
-        return rows if isinstance(rows, MappingABC) else {}
+    def delete_estimate(self, voucher_no: str) -> None:
+        """Delete an estimate; a StorageError says why it could not be."""
+        self._db.delete_single_estimate(voucher_no)

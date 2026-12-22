@@ -11,6 +11,7 @@ from PySide6.QtCore import QObject, QThread, Signal
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 from silverestimate.persistence.database_driver import ReadConnectionFactory
+from silverestimate.persistence.errors import StorageError
 from silverestimate.ui.database_maintenance import run_database_maintenance
 from silverestimate.ui.message_dialogs import (
     ask_with_option,
@@ -162,11 +163,15 @@ class MainCommands(QObject):
             return MainCommandOutcome(MainCommandStatus.CANCELLED)
 
         try:
-            if not self.db.drop_tables():
+            try:
+                self.db.drop_tables()
+            except StorageError as exc:
                 QMessageBox.critical(
                     self.main_window,
                     "Data Not Deleted",
-                    "The data could not be deleted. Nothing was changed.",
+                    with_details(
+                        "The data could not be deleted. Nothing was changed.", exc
+                    ),
                 )
                 return MainCommandOutcome(
                     MainCommandStatus.FAILED,
@@ -368,39 +373,32 @@ class MainCommands(QObject):
             return MainCommandOutcome(MainCommandStatus.CANCELLED)
 
         try:
-            if self.db.delete_all_estimates():
-                message = "All estimates have been deleted."
-                QMessageBox.information(
-                    self.main_window,
-                    "All Estimates Deleted",
-                    message,
-                )
-                widget = getattr(self.main_window, "estimate_widget", None)
-                if widget:
-                    try:
-                        widget.clear_form(confirm=False)
-                    except Exception as form_exc:
-                        self.logger.error(
-                            "Error clearing estimate form: %s", form_exc, exc_info=True
-                        )
-                return MainCommandOutcome(MainCommandStatus.SUCCESS, message)
-            else:
-                message = "The estimates could not be deleted. Nothing was changed."
-                QMessageBox.critical(
-                    self.main_window,
-                    "Estimates Not Deleted",
-                    message,
-                )
-                return MainCommandOutcome(MainCommandStatus.FAILED, message)
-        except Exception as exc:
-            self.logger.error("Error deleting all estimates: %s", exc, exc_info=True)
-            message = with_details("The estimates could not be deleted.", exc)
+            self.db.delete_all_estimates()
+        except StorageError as exc:
+            message = with_details(
+                "The estimates could not be deleted. Nothing was changed.", exc
+            )
             QMessageBox.critical(
                 self.main_window,
                 "Estimates Not Deleted",
                 message,
             )
             return MainCommandOutcome(MainCommandStatus.FAILED, message)
+        message = "All estimates have been deleted."
+        QMessageBox.information(
+            self.main_window,
+            "All Estimates Deleted",
+            message,
+        )
+        widget = getattr(self.main_window, "estimate_widget", None)
+        if widget:
+            try:
+                widget.clear_form(confirm=False)
+            except Exception as form_exc:
+                self.logger.error(
+                    "Error clearing estimate form: %s", form_exc, exc_info=True
+                )
+        return MainCommandOutcome(MainCommandStatus.SUCCESS, message)
 
     def _start_item_catalog_export_worker(
         self,

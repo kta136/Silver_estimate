@@ -4,10 +4,7 @@ import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QKeyEvent
 
-from silverestimate.persistence.repository_results import (
-    RepositoryFailureKind,
-    RepositoryResult,
-)
+from silverestimate.persistence.errors import StorageError
 from silverestimate.persistence.silver_bar_query_repository import (
     SilverBarsSnapshotRepository,
 )
@@ -235,19 +232,24 @@ def test_note_edit_saves_and_invalidates_print_confirmation(
     assert confirmations.prompts == ["List Note: Note for this list"]
 
 
-@pytest.mark.parametrize("prefix", ["", "4"])
-def test_suggestion_paging_works_from_arrow_key(workspace, qtbot, prefix):
+@pytest.mark.parametrize(
+    "prefix, count, summary", [("", 62, "62 available"), ("4", 59, "59 matches")]
+)
+def test_every_available_bar_is_listed_and_can_be_chosen(
+    workspace, qtbot, prefix, count, summary
+):
     dialog, db = workspace
     for i in range(55):
         insert_silver_bar(db, "1", 400 + i, 99)
     dialog.weight_search_edit.setText(prefix)
     dialog.focus_weight()
-    qtbot.waitUntil(lambda: dialog.suggestions_model.rowCount() == 50)
-    dialog.suggestions_table.selectRow(49)
-    qtbot.keyClick(dialog.weight_search_edit, Qt.Key.Key_Down)
-    qtbot.waitUntil(lambda: dialog.suggestions_model.rowCount() > 50)
-    assert dialog.suggestions_table.currentIndex().row() == 50
-    chosen = dialog.suggestions_model.bar_id_at(50)
+    qtbot.waitUntil(lambda: dialog.suggestions_model.rowCount() == count)
+    assert dialog.available_count_label.text() == summary
+    dialog.suggestions_table.selectRow(count - 2)
+    for _ in range(2):
+        qtbot.keyClick(dialog.weight_search_edit, Qt.Key.Key_Down)
+        assert dialog.suggestions_table.currentIndex().row() == count - 1
+    chosen = dialog.suggestions_model.bar_id_at(count - 1)
     qtbot.keyClick(dialog.weight_search_edit, Qt.Key.Key_Return)
     assert dialog.snapshot.bars[0]["bar_id"] == chosen
 
@@ -269,7 +271,7 @@ def test_escape_dismisses_blank_browsing_until_explicit_reopen(workspace, qtbot)
 
 def test_empty_inventory_is_distinct_from_unmatched_filter(workspace, qtbot):
     dialog, db = workspace
-    db.add_bars_to_list(list(range(1, 8))).unwrap()
+    db.add_bars_to_list(list(range(1, 8)))
     dialog.focus_weight()
     qtbot.waitUntil(lambda: dialog.status_label.text() == "No available bars.")
     assert not dialog.suggestions_panel.isVisible()
@@ -351,11 +353,11 @@ def test_failed_add_keeps_input_creates_no_list_and_enter_retries(
 ):
     dialog, db = workspace
     original = db.add_bars_to_list
-    monkeypatch.setattr(
-        db,
-        "add_bars_to_list",
-        lambda *a: RepositoryResult.failed(RepositoryFailureKind.STORAGE, "Try again"),
-    )
+
+    def fail(*_args):
+        raise StorageError("Try again")
+
+    monkeypatch.setattr(db, "add_bars_to_list", fail)
     dialog.weight_search_edit.setText("40")
     qtbot.keyClick(dialog.weight_search_edit, Qt.Key.Key_Return)
     qtbot.waitUntil(lambda: "Try again" in dialog.status_label.text())
@@ -376,9 +378,7 @@ def test_keyboard_workspace_layout(workspace, qtbot, qt_application_state, tmp_p
 
     dialog, db = workspace
     apply_light_application_theme(QApplication.instance())
-    dialog.apply_snapshot(
-        db.add_bars_to_list([5, 6, 7], note="Morning dispatch").unwrap()
-    )
+    dialog.apply_snapshot(db.add_bars_to_list([5, 6, 7], note="Morning dispatch"))
     dialog.weight_search_edit.setText("40")
     qtbot.waitUntil(lambda: dialog.suggestions_panel.isVisible())
     for width, height in ((1080, 760), (760, 520)):

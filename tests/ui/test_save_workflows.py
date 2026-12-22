@@ -7,7 +7,7 @@ import pytest
 from PySide6.QtWidgets import QLineEdit, QMessageBox
 
 from silverestimate.ui.estimate_entry_logic.constants import COL_GROSS
-from silverestimate.ui.print_payload_builder import PrintPayloadBuilder
+from silverestimate.ui.print_manager import PrintManager
 from tests.ui.test_history_safeguards import _draft, history_db
 
 __all__ = ["history_db"]
@@ -79,11 +79,9 @@ def test_preview_state_survives_tunch_changes(history_db, make_estimate_widget):
     workflow = widget.workflow_controller
     for expected in ("Unsaved draft", "Saved estimate"):
         data = workflow._build_current_estimate_preview_data("DRAFT")
-        payload = PrintPayloadBuilder().build_estimate_preview_payload(
-            "DRAFT", fetch_estimate=lambda _: None, estimate_data=data
-        )
+        payload = PrintManager().estimate_payload(data)
         assert expected in payload.title
-        assert expected in payload.tunch_visibility_factory(True).title
+        assert expected in payload.with_tunch(True).title
         assert workflow.save_estimate(continue_editing=True)
 
 
@@ -216,9 +214,6 @@ def test_save_button_persists_then_previews_and_clears(
     assert statuses[-1] == ("Estimate 'DRAFT' saved successfully.", 5000)
     assert widget.voucher_edit.text() != "DRAFT"
     assert history_db.get_estimate_by_voucher("DRAFT") is not None
-    assert not hasattr(widget.primary_actions, "save_options_button")
-    assert not hasattr(widget, "save_and_print")
-    assert not hasattr(widget, "save_and_new")
 
 
 def test_failures_the_user_caused_are_shown_not_only_logged(
@@ -242,9 +237,7 @@ def test_a_loaded_note_shows_its_first_words_and_all_of_it_on_hover(
     history_db, make_estimate_widget
 ):
     note = "Delhi refinery - urgent, deliver by Friday evening without fail"
-    assert history_db.save_estimate_atomic(
-        "LONG", "2026-09-05", 75, [], [], {"note": note}
-    ).success
+    history_db.save_estimate_atomic("LONG", "2026-09-05", 75, [], [], {"note": note})
     widget = make_estimate_widget(history_db)
 
     widget.voucher_edit.setText("LONG")

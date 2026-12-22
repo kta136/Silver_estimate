@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 
+from silverestimate.persistence.database_manager import (
+    MaintenanceOutcome,
+    MaintenanceStatus,
+)
 from silverestimate.security.credential_store import CredentialStoreError
 from silverestimate.services.password_change_service import (
     PasswordChangeActions,
@@ -15,7 +18,7 @@ from silverestimate.services.password_change_service import (
 
 
 class _PasswordHarness:
-    def __init__(self, *, database_status: str = "SUCCESS") -> None:
+    def __init__(self, *, database_status=MaintenanceStatus.SUCCESS) -> None:
         self.credentials = {
             "main": "hash-old-main",
             "backup": "hash-old-recovery",
@@ -38,16 +41,11 @@ class _PasswordHarness:
     def _set_credential(self, kind: str, value: str) -> None:
         self.credentials[kind] = value
 
-    def _change_database_password(self, password: str) -> object:
+    def _change_database_password(self, password: str) -> MaintenanceOutcome:
         self.database_passwords.append(password)
-        return SimpleNamespace(
-            status=SimpleNamespace(name=self.database_status),
-            message=(
-                "Passwords updated."
-                if self.database_status == "SUCCESS"
-                else "Database rekey rolled back."
-            ),
-        )
+        if self.database_status is None:
+            raise RuntimeError("The database did not answer.")
+        return MaintenanceOutcome(self.database_status, "Database result.")
 
 
 def _valid_request() -> PasswordChangeRequest:
@@ -126,7 +124,7 @@ def test_short_passwords_are_refused_like_at_first_setup(
 
 
 def test_database_rollback_clears_transitional_credentials() -> None:
-    harness = _PasswordHarness(database_status="ROLLED_BACK")
+    harness = _PasswordHarness(database_status=MaintenanceStatus.ROLLED_BACK)
     service = PasswordChangeService(harness.actions())
 
     result = service.change_passwords(_valid_request())
@@ -146,7 +144,9 @@ def test_credential_store_failure_returns_explicit_error() -> None:
         delete_credential=lambda _kind: None,
         verify_password=lambda _stored, _provided: False,
         hash_password=lambda _password: None,
-        change_database_password=lambda _password: None,
+        change_database_password=lambda _password: MaintenanceOutcome(
+            MaintenanceStatus.SUCCESS, ""
+        ),
     )
 
     result = PasswordChangeService(actions).change_passwords(_valid_request())
@@ -156,7 +156,7 @@ def test_credential_store_failure_returns_explicit_error() -> None:
 
 
 def test_uncertain_database_outcome_keeps_recovery_credentials():
-    harness = _PasswordHarness(database_status="RECOVERY_REQUIRED")
+    harness = _PasswordHarness(database_status=None)
     result = PasswordChangeService(harness.actions()).change_passwords(_valid_request())
     assert result.status is PasswordChangeStatus.FAILED
     assert harness.credentials["main"] == "hash-old-main"

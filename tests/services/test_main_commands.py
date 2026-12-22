@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 
+from silverestimate.persistence.errors import StorageError
 from silverestimate.services import main_commands
 
 
@@ -309,7 +310,6 @@ def test_delete_all_data_success_refreshes_views(monkeypatch):
     class _DB:
         def drop_tables(self):
             actions.append("drop")
-            return True
 
         def setup_database(self):
             actions.append("setup")
@@ -381,13 +381,19 @@ def test_delete_all_data_handles_drop_tables_failure(monkeypatch):
 
     class _DB:
         def drop_tables(self):
-            return False
+            raise StorageError("disk is full")
+
+        def setup_database(self):
+            raise AssertionError("nothing was dropped")
 
     commands = _make_commands(db_manager=_DB())
 
-    commands.delete_all_data()
+    outcome = commands.delete_all_data()
 
-    assert _MessageBoxStub.critical_calls
+    assert outcome.status is main_commands.MainCommandStatus.FAILED
+    [shown] = _MessageBoxStub.critical_calls
+    assert "Nothing was changed." in shown[2]
+    assert "disk is full" in shown[2]
 
 
 def test_delete_all_data_handles_exceptions(monkeypatch):
@@ -513,7 +519,7 @@ def test_delete_all_estimates_clears_form(monkeypatch):
 
     class _DB:
         def delete_all_estimates(self):
-            return True
+            pass
 
     clear_calls: list[bool] = []
 
@@ -541,13 +547,16 @@ def test_delete_all_estimates_handles_database_failure(monkeypatch):
 
     class _DB:
         def delete_all_estimates(self):
-            return False
+            raise StorageError("disk is full")
 
     commands = _make_commands(db_manager=_DB())
 
-    commands.delete_all_estimates()
+    outcome = commands.delete_all_estimates()
 
-    assert _MessageBoxStub.critical_calls
+    assert outcome.status is main_commands.MainCommandStatus.FAILED
+    [shown] = _MessageBoxStub.critical_calls
+    assert "Nothing was changed." in shown[2]
+    assert "disk is full" in shown[2]
 
 
 def test_delete_all_estimates_handles_clear_form_exception(monkeypatch):
@@ -557,7 +566,7 @@ def test_delete_all_estimates_handles_clear_form_exception(monkeypatch):
 
     class _DB:
         def delete_all_estimates(self):
-            return True
+            pass
 
     class _EstimateWidget:
         def clear_form(self, confirm=True):

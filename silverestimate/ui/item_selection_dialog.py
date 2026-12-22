@@ -113,7 +113,6 @@ class ItemSelectionDialog(QDialog):
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Try code prefix or item name")
         self.search_edit.textChanged.connect(self._schedule_filter)
-        self.search_edit.returnPressed.connect(self._accept_top_result)
         self.search_edit.installEventFilter(self)
         search_layout.addWidget(self.search_edit, 1)
 
@@ -247,6 +246,8 @@ class ItemSelectionDialog(QDialog):
         self.select_button = QPushButton("Select")
         self.select_button.setObjectName("ItemSelectionPrimaryButton")
         self.select_button.clicked.connect(self._accept_if_selected)
+        # Enter chooses the item, except on a button that has the focus.
+        self.select_button.setDefault(True)
         footer.addWidget(self.select_button)
 
         cancel_button = QPushButton("Cancel")
@@ -256,8 +257,6 @@ class ItemSelectionDialog(QDialog):
         root.addLayout(footer)
 
         QShortcut(QKeySequence.StandardKey.Find, self, self._focus_search)
-        QShortcut(QKeySequence(Qt.Key.Key_Return), self, self._accept_top_result)
-        QShortcut(QKeySequence(Qt.Key.Key_Enter), self, self._accept_top_result)
 
         self.search_edit.setText(self.search_term)
         QTimer.singleShot(0, self._focus_search)
@@ -267,12 +266,12 @@ class ItemSelectionDialog(QDialog):
         self.search_edit.selectAll()
 
     def eventFilter(self, watched, event):
-        if (
-            watched is self.search_edit
-            and event.type() == QEvent.Type.KeyPress
-            and event.key() == Qt.Key.Key_Down
-            and self._filtered_items
-        ):
+        if watched is not self.search_edit or event.type() != QEvent.Type.KeyPress:
+            return super().eventFilter(watched, event)
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._accept_top_result()
+            return True
+        if event.key() == Qt.Key.Key_Down and self._filtered_items:
             target_row = self._current_row()
             if target_row < 0:
                 target_row = 0
@@ -423,6 +422,10 @@ class ItemSelectionDialog(QDialog):
         self.accept()
 
     def _accept_top_result(self) -> None:
+        if self._filter_timer.isActive():
+            # Typed just now: choose from what the box says, not the last list.
+            self._filter_timer.stop()
+            self._apply_filter_now()
         if not self._filtered_items:
             return
 

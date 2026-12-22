@@ -2,6 +2,7 @@ import logging
 import logging.handlers
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -125,3 +126,33 @@ def test_cleanup_removes_old_files_but_not_the_ones_in_use(tmp_path, root_loggin
     assert not leftover.exists()
     assert in_use.exists()
     assert recent.exists()
+
+
+def test_log_actions_use_the_folder_being_written_not_the_current_one(
+    tmp_path, monkeypatch
+):
+    """The app may be started from another folder or use its fallback folder."""
+    from silverestimate.ui import settings_logging_page as page
+
+    writing, current = tmp_path / "fallback", tmp_path / "current"
+    for folder in (writing, current / "logs"):
+        folder.mkdir(parents=True)
+        (folder / "old.log").write_text("old")
+        os.utime(folder / "old.log", (0, 0))
+    monkeypatch.chdir(current)
+    handler = logging.FileHandler(writing / "silver_app.log")
+    monkeypatch.setattr(logging.getLogger(), "handlers", [handler])
+    opened = []
+    monkeypatch.setattr(
+        page.QDesktopServices, "openUrl", lambda url: opened.append(url) or True
+    )
+    try:
+        assert app_logger.active_log_dir() == writing
+        controller = page.SettingsLoggingController(app_logger.get_app_settings())
+        assert controller.cleanup_logs(1) == (True, "Removed 1 old log file.")
+        assert controller.open_logs_folder() == ""
+    finally:
+        handler.close()
+    assert not (writing / "old.log").exists()
+    assert (current / "logs" / "old.log").exists()
+    assert Path(opened[0].toLocalFile()) == writing

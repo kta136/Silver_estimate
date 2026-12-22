@@ -151,15 +151,13 @@ silver_bars (1) ----< (M) bar_transfers
 3. **Silver Bars**: Created only on first estimate save
 4. **Calculations**: Net = Gross - Poly, Fine = Net × (Purity/100). Numeric Purity/Tunch is finite and non-negative, and may exceed 100; 10.00 g at 125.50% yields 12.55 g fine. Do not add a 100% database constraint or clamp fine weight to net weight.
 5. **Wage Types**: PC (per piece) or WT (per weight)
-6. **Status Values**: `In Stock`, `Assigned`, `Issued`, and `Sold`
+6. **Status Values**: `In Stock`, `Assigned` and `Issued`
 7. **Stable Line Identity**: `estimate_items.line_key` links a source line to `silver_bars.source_line_key`
 8. **Tunch**: Optional free-text catalog value with no percentage cap; estimates print the line snapshot captured at save. This text field is distinct from numeric `purity`, which drives calculations.
 
 ## Historical Schema Versions
 
-The runtime creates version 10 databases and transactionally upgrades versions 8 and 9.
-Older version transitions below are historical documentation, not supported
-upgrade paths in this release.
+The runtime creates and opens version 10 only. The transitions below are history.
 
 ### Version 0 → 1
 - Established the silver-bar/list/transfer schema and normalized missing baseline columns.
@@ -194,12 +192,21 @@ upgrade paths in this release.
   unknown; their lines stay visible, printable and saveable.
 - Catalog removal clears only the optional master reference, preserving snapshots.
 
+### Additions within version 10
+
+- `kept_drafts` holds recovery copies the user chose to decide about later (`token`
+  primary key, `voucher_no`, `payload`, `updated_utc`). A database or backup without
+  it gains it when it is next opened.
+- `bar_list_numbers` remembers the last silver-bar list number given out each day
+  (`day` primary key, `last_number`), so a deleted list's number is not used again.
+- Seven indexes that repeated a primary key, a unique column or the start of a
+  longer index are dropped when the database is next opened.
+
 Fresh schema creation, mandatory indexes, validation, and the schema-version
 write run in one transaction. Any failure rolls the full setup back.
 
-The version notes in this section are history. This release creates version 10
-and opens version 10 only; the 8 → 9 and 9 → 10 upgrade steps shipped up to
-v4.07, so an older database must be opened once with v4.04 to v4.07 first.
+The 8 → 9 and 9 → 10 upgrade steps shipped up to v4.07, so an older database must be
+opened once with v4.04 to v4.07 first.
 
 ## Performance-Critical Indexes
 

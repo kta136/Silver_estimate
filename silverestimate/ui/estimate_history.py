@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import QDate, QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -61,8 +61,8 @@ FULL_FILTER_WIDTH = 1180
 @dataclass(frozen=True)
 class _HistoryLoadRequest:
     connection_factory: Callable[[threading.Event | None], Any]
-    date_from: str
-    date_to: str
+    date_from: str | None
+    date_to: str | None
     voucher_search: str
     cursor: EstimateHistoryCursor | None
     append: bool
@@ -98,6 +98,10 @@ class EstimateHistoryDialog(QDialog):
         self.logger = logging.getLogger(__name__)
         self.main_window = main_window_ref  # Store the explicit reference to MainWindow
         self.selected_voucher = None
+        # Vouchers deleted here, for the screen that opened this window.
+        self.deleted_vouchers: set[str] = set()
+        self._all_dates = True
+        self._voucher_to_reselect: str | None = None
         self._closing = False
         self._history_page_state = PagedLoadState[
             dict[str, Any],
@@ -233,6 +237,8 @@ class EstimateHistoryDialog(QDialog):
         self.date_to.setMinimumWidth(116)
         self.date_to.setMaximumWidth(126)
         filter_layout.addWidget(self.date_to)
+        for date_edit in (self.date_from, self.date_to):
+            date_edit.dateChanged.connect(self._limit_to_dates)
 
         for text, tip, handler in (
             ("Today", "Show today's estimates", self._show_today),
@@ -261,7 +267,6 @@ class EstimateHistoryDialog(QDialog):
         self.voucher_search.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
         )
-        self.voucher_search.returnPressed.connect(self.load_estimates)
         filter_layout.addWidget(self.voucher_search, 1)
 
         self.search_button = QPushButton("Search")
@@ -269,6 +274,9 @@ class EstimateHistoryDialog(QDialog):
         self.search_button.setIcon(get_icon("search", widget=self, color="#ffffff"))
         self.search_button.setMinimumWidth(88)
         self.search_button.clicked.connect(self.load_estimates)
+        # Enter in the filter row searches (see keyPressEvent). Without this Qt
+        # would make the first button, Today, the one that Enter presses.
+        self.search_button.setDefault(True)
         filter_layout.addWidget(self.search_button)
 
         self.results_summary_label = QLabel("Loading estimates...")
@@ -414,9 +422,28 @@ class EstimateHistoryDialog(QDialog):
         # to reach Search; its heading only repeats the window title.
         self._filter_title.setVisible(self.width() >= FULL_FILTER_WIDTH)
 
+    def _limit_to_dates(self, *_args) -> None:
+        """Search between the two dates shown from now on."""
+        self._all_dates = False
+
+    def _show_dates(self, start: QDate, end: QDate) -> None:
+        """Show a range without it counting as a choice of dates."""
+        with QSignalBlocker(self.date_from), QSignalBlocker(self.date_to):
+            self.date_from.setDate(start)
+            self.date_to.setDate(end)
+
+    def _date_limits(self) -> tuple[str | None, str | None]:
+        """Return the dates to search between, or no limits for All Dates."""
+        if self._all_dates:
+            return None, None
+        return (
+            self.date_from.date().toString("yyyy-MM-dd"),
+            self.date_to.date().toString("yyyy-MM-dd"),
+        )
+
     def _show_range(self, start: QDate, end: QDate) -> None:
-        self.date_from.setDate(start)
-        self.date_to.setDate(end)
+        self._show_dates(start, end)
+        self._limit_to_dates()
         self.load_estimates()
 
     def _show_today(self) -> None:
@@ -429,9 +456,21 @@ class EstimateHistoryDialog(QDialog):
 
     def _clear_filters(self) -> None:
         self.voucher_search.clear()
-        self.date_from.setDate(self._resolve_first_estimate_date())
-        self.date_to.setDate(QDate.currentDate())
+        self._show_dates(self._resolve_first_estimate_date(), QDate.currentDate())
+        self._all_dates = True
         self.load_estimates()
+
+    def _show_latest_date(self, rows: list[dict[str, Any]]) -> None:
+        """Let the To date cover every estimate shown, also those dated ahead."""
+        latest = max(
+            (
+                QDate.fromString(str(row.get("date") or "")[:10], "yyyy-MM-dd")
+                for row in rows
+            ),
+            default=QDate(),
+        )
+        if latest.isValid() and latest > self.date_to.date():
+            self._show_dates(self.date_from.date(), latest)
 
     def _resolve_first_estimate_date(self):
         """Resolve the earliest estimate date, falling back to today."""
@@ -453,6 +492,10 @@ class EstimateHistoryDialog(QDialog):
         if self._closing:
             return
         if not append:
+            # The rows are cleared now and arrive later, so remember the choice.
+            self._voucher_to_reselect = (
+                self.get_selected_voucher() or self._voucher_to_reselect
+            )
             self._history_page_state.reset()
             self.estimates_model.set_rows([])
             self.load_more_button.setVisible(False)
@@ -487,8 +530,7 @@ class EstimateHistoryDialog(QDialog):
 
         request = _HistoryLoadRequest(
             connection_factory,
-            self.date_from.date().toString("yyyy-MM-dd"),
-            self.date_to.date().toString("yyyy-MM-dd"),
+            *self._date_limits(),
             self.voucher_search.text().strip(),
             self._history_page_state.cursor,
             append,
@@ -499,12 +541,13 @@ class EstimateHistoryDialog(QDialog):
         self,
     ) -> Page[dict[str, Any], EstimateHistoryCursor]:
         getter = getattr(self.db_manager, "get_estimate_history_page", None)
+        date_from, date_to = self._date_limits()
         if callable(getter):
             return cast(
                 Page[dict[str, Any], EstimateHistoryCursor],
                 getter(
-                    date_from=self.date_from.date().toString("yyyy-MM-dd"),
-                    date_to=self.date_to.date().toString("yyyy-MM-dd"),
+                    date_from=date_from,
+                    date_to=date_to,
                     voucher_search=self.voucher_search.text().strip(),
                     cursor=self._history_page_state.cursor,
                     limit=500,
@@ -539,9 +582,10 @@ class EstimateHistoryDialog(QDialog):
         *,
         append: bool = False,
     ) -> None:
-        selected_voucher = self.get_selected_voucher()
         self._history_page_state.apply(page, append=append)
         history_rows = self._history_page_state.last_page_rows
+        if self._all_dates:
+            self._show_latest_date(history_rows)
         table = self.estimates_table
         table.setUpdatesEnabled(False)
         table.blockSignals(True)
@@ -591,11 +635,13 @@ class EstimateHistoryDialog(QDialog):
                         row
                         for row in range(self.estimates_model.rowCount())
                         if self.estimates_model.row_payload(row).voucher_no
-                        == selected_voucher
+                        == self._voucher_to_reselect
                     ),
                     0,
                 )
+                self._voucher_to_reselect = None
                 table.selectRow(selected_row)
+                table.scrollTo(self.estimates_model.index(selected_row, 0))
             elif not append:
                 table.clearSelection()
             self._update_selected_details()
@@ -738,6 +784,14 @@ class EstimateHistoryDialog(QDialog):
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self.reject()
+        elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            # A focused button has already taken Enter for itself.
+            if event.isAutoRepeat():
+                return
+            if not self.estimates_table.hasFocus():
+                self.load_estimates()
+            elif self.open_button.isEnabled():
+                self.accept()
         else:
             super().keyPressEvent(event)
 
@@ -826,6 +880,7 @@ class EstimateHistoryDialog(QDialog):
             try:
                 success = self.db_manager.delete_single_estimate(voucher_no)
                 if success:
+                    self.deleted_vouchers.add(voucher_no)
                     # The estimate leaving the list is the confirmation.
                     self.load_estimates()
                 else:

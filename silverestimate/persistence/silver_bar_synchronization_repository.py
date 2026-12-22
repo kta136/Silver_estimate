@@ -14,6 +14,7 @@ from silverestimate.persistence.database_driver import Cursor
 from silverestimate.persistence.silver_bar_query_repository import (
     SilverBarRepositoryBase,
 )
+from silverestimate.persistence.voucher_deletion_repository import BAR_WAS_ISSUED_SQL
 
 
 @dataclass(frozen=True)
@@ -38,7 +39,7 @@ class BarReconciliationPlan:
 
 
 class SilverBarSynchronizationRepository(SilverBarRepositoryBase):
-    """Preserve bar identity and reject edits to inventory with a lifecycle history."""
+    """Preserve bar identity; reject edits to bars in a list or ever issued."""
 
     @staticmethod
     def _values(bar: Mapping[str, Any]) -> tuple[float, float]:
@@ -49,7 +50,7 @@ class SilverBarSynchronizationRepository(SilverBarRepositoryBase):
         return (
             bar["status"] == "In Stock"
             and bar["list_id"] is None
-            and not bar["has_transfers"]
+            and not bar["was_issued"]
         )
 
     @staticmethod
@@ -69,6 +70,22 @@ class SilverBarSynchronizationRepository(SilverBarRepositoryBase):
             "line_key": str(item.get("line_key") or "").strip(),
         }
 
+    @staticmethod
+    def _require_unused_line(cursor: Cursor, voucher_no: str, line_key: str) -> None:
+        """Refuse to put one physical bar in stock again under another estimate."""
+        cursor.execute(
+            "SELECT estimate_voucher_no FROM silver_bars "
+            "WHERE source_line_key = ? AND estimate_voucher_no != ? LIMIT 1",
+            (line_key, voucher_no),
+        )
+        owner = cursor.fetchone()
+        if owner is not None:
+            raise ValueError(
+                f"A silver bar in this estimate is already in stock from estimate "
+                f"{owner[0]}. Remove that line and enter the bar again if it is a "
+                "different one."
+            )
+
     def prepare(
         self, cursor: Cursor, voucher_no: str, items: list[dict[str, Any]]
     ) -> BarReconciliationPlan:
@@ -80,12 +97,9 @@ class SilverBarSynchronizationRepository(SilverBarRepositoryBase):
         """
         desired = [self._normalize(item) for item in items]
         cursor.execute(
-            """SELECT bars.*, EXISTS (
-                   SELECT 1 FROM bar_transfers AS transfers
-                   WHERE transfers.silver_bar_id = bars.bar_id
-               ) AS has_transfers
+            f"""SELECT bars.*, {BAR_WAS_ISSUED_SQL} AS was_issued
                FROM silver_bars AS bars
-               WHERE bars.estimate_voucher_no = ? ORDER BY bars.bar_id""",
+               WHERE bars.estimate_voucher_no = ? ORDER BY bars.bar_id""",  # noqa: S608
             (voucher_no,),
         )
         existing = [dict(row) for row in cursor.fetchall()]
@@ -151,13 +165,19 @@ class SilverBarSynchronizationRepository(SilverBarRepositoryBase):
         for i, bar in enumerate(desired):
             matched = matches.get(i)
             if matched is None:
+                self._require_unused_line(cursor, voucher_no, bar["line_key"])
                 inserts.append(bar)
             elif self._values(matched) != self._values(bar):
                 if not self._mutable(matched):
                     raise ValueError(
-                        f"Silver bar {matched['bar_id']} is assigned, issued, or has transfer history. "
+                        f"Silver bar {matched['bar_id']} is in a list or has been issued. "
                         "Its weight and purity cannot be changed from the estimate."
                     )
+                updates.append((matched["bar_id"], bar))
+            elif self._mutable(matched) and (
+                float(matched["fine_weight"] or 0) != bar["fine_weight"]
+            ):
+                # The stock follows the line it came from, fine weight included.
                 updates.append((matched["bar_id"], bar))
             elif matched["source_line_key"] != bar["line_key"]:
                 links.append((matched["bar_id"], bar["line_key"]))
@@ -172,7 +192,7 @@ class SilverBarSynchronizationRepository(SilverBarRepositoryBase):
                 )
             if not self._mutable(old):
                 raise ValueError(
-                    f"Silver bar {old['bar_id']} is assigned, issued, or has transfer history. "
+                    f"Silver bar {old['bar_id']} is in a list or has been issued. "
                     "Its estimate line cannot be removed or replaced."
                 )
             removals.append(old["bar_id"])

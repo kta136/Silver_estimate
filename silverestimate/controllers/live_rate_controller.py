@@ -49,6 +49,8 @@ class LiveRateController(QObject):
         self._last_refresh_at: QDateTime | None = None
         self._last_source: str | None = None
         self._last_error: str | None = None
+        # Problems logged since the last real rate; offline retries repeat them.
+        self._logged_errors: set[str] = set()
         self._connection_state = "idle"
         self._manual_refresh = False
         self._ui_enabled = True
@@ -70,11 +72,8 @@ class LiveRateController(QObject):
             ),
         )
 
-    def initialize(self, *, initial_refresh_delay_ms: int = 500) -> None:
-        show_ui = self.apply_visibility_settings()
-        self.apply_timer_settings(force_show_ui=show_ui)
-        if show_ui:
-            self._single_shot(initial_refresh_delay_ms, self.refresh_now)
+    def initialize(self) -> None:
+        self.apply_settings()
 
     def shutdown(self) -> None:
         try:
@@ -82,8 +81,20 @@ class LiveRateController(QObject):
         except Exception as exc:
             self._logger.debug("Failed to stop live-rate stream: %s", exc)
 
-    def apply_visibility_settings(self) -> bool:
-        show_ui, _, _ = self._read_settings()
+    def apply_settings(self) -> None:
+        """Keep the rate up to date while it is shown, and stop when it is hidden."""
+        try:
+            if self._apply_visibility():
+                self._start_stream()
+            else:
+                self._stop_stream()
+        except Exception as exc:
+            self._logger.warning(
+                "Unable to apply DDA live-rate settings: %s", exc, exc_info=True
+            )
+
+    def _apply_visibility(self) -> bool:
+        show_ui = self._is_enabled()
         self._ui_enabled = show_ui
         widget = self._widget_getter()
         if not widget:
@@ -122,28 +133,6 @@ class LiveRateController(QObject):
                 self._logger.debug("Failed to update live-rate metadata: %s", exc)
         return show_ui
 
-    def apply_timer_settings(self, *, force_show_ui: bool | None = None) -> None:
-        show_ui, auto_refresh, _ = self._read_settings()
-        if force_show_ui is not None:
-            show_ui = force_show_ui
-        try:
-            self._stop_stream()
-        except Exception as exc:
-            self._logger.debug("Failed to stop live-rate stream: %s", exc)
-        if auto_refresh and show_ui:
-            try:
-                self._start_stream()
-            except Exception as exc:
-                self._logger.warning(
-                    "Unable to start DDA live-rate stream: %s", exc, exc_info=True
-                )
-        else:
-            self._logger.info(
-                "DDA live rate disabled (ui=%s, automatic=%s)",
-                show_ui,
-                auto_refresh,
-            )
-
     def refresh_now(self) -> None:
         if not self._ui_enabled:
             return
@@ -151,7 +140,7 @@ class LiveRateController(QObject):
         try:
             if self._stream is None:
                 self._start_stream()
-            elif self._read_settings()[0]:
+            elif self._is_enabled():
                 self._stream.request_refresh()
             self._status_callback("Refreshing live rate.", 1500, "info")
             return
@@ -161,7 +150,7 @@ class LiveRateController(QObject):
 
     def _start_stream(self) -> None:
         """Open a fresh DDA stream unless live rates are off or one is open."""
-        if self._stream is not None or not self._read_settings()[0]:
+        if self._stream is not None or not self._is_enabled():
             return
         stream = self._stream_factory(logger=self._logger, parent=self)
         stream.rate_received.connect(self._handle_rate_updated)
@@ -197,7 +186,17 @@ class LiveRateController(QObject):
         if not isinstance(snapshot, DdaRateSnapshot):
             self._handle_stream_error("DDA stream emitted an invalid snapshot.")
             return
-        self._single_shot(0, lambda: self._update_display(snapshot))
+        self._single_shot(0, lambda: self._show_new_rate(snapshot))
+
+    def _show_new_rate(self, snapshot: DdaRateSnapshot) -> None:
+        if snapshot.transport != "cache":
+            self._last_error = None
+            self._logged_errors.clear()
+        self._update_display(snapshot)
+        # Only a rate that was just fetched counts as a successful refresh.
+        if self._manual_refresh and snapshot.transport != "cache":
+            self._manual_refresh = False
+            self._status_callback("Live rate updated", 2000, "info")
 
     def _handle_feed_status(self, payload: object) -> None:
         if not isinstance(payload, dict):
@@ -215,8 +214,10 @@ class LiveRateController(QObject):
 
     def _handle_stream_error(self, message: str) -> None:
         self._last_error = str(message)
-        self._logger.warning("DDA live-rate stream: %s", message)
-        if self._last_snapshot is None and self._manual_refresh:
+        if self._last_error not in self._logged_errors:
+            self._logged_errors.add(self._last_error)
+            self._logger.warning("DDA live-rate stream: %s", message)
+        if self._last_snapshot is None:
             widget = self._widget_getter()
             label = getattr(widget, "live_rate_value_label", None) if widget else None
             meta = getattr(widget, "live_rate_meta_label", None) if widget else None
@@ -224,14 +225,20 @@ class LiveRateController(QObject):
                 label.setText("Unavailable")
             if meta is not None:
                 meta.setText("Retry")
-            self._status_callback("Live rate unavailable", 3000, "warning")
+        if self._manual_refresh:
             self._manual_refresh = False
+            self._status_callback(
+                "Live rate unavailable"
+                if self._last_snapshot is None
+                else "Live rate not refreshed. Showing the last one received.",
+                3000,
+                "warning",
+            )
 
     def _update_display(self, snapshot: DdaRateSnapshot) -> None:
         widget = self._widget_getter()
         label = getattr(widget, "live_rate_value_label", None) if widget else None
         if label is None:
-            self._manual_refresh = False
             return
         try:
             gram_rate = snapshot.final_rate / 1000.0
@@ -286,23 +293,14 @@ class LiveRateController(QObject):
         self._last_snapshot = snapshot
         self._last_refresh_at = QDateTime.currentDateTime()
         self._last_source = source
-        self._last_error = None if not stale else self._last_error
-        if self._manual_refresh:
-            self._status_callback("Live rate updated", 2000, "info")
-        self._manual_refresh = False
 
-    def _read_settings(self) -> tuple[bool, bool, int]:
+    def _is_enabled(self) -> bool:
         try:
             settings = as_settings_reader(self._settings_provider())
-            show_ui = settings.get_bool(SettingsKey.RATES_LIVE_ENABLED, True)
-            automatic = settings.get_bool(
-                SettingsKey.RATES_AUTO_REFRESH_ENABLED,
-                True,
-            )
-            return show_ui, automatic, 10
+            return settings.get_bool(SettingsKey.RATES_LIVE_ENABLED, True)
         except Exception as exc:
             self._logger.debug("Using default DDA live-rate settings: %s", exc)
-            return True, True, 10
+            return True
 
 
 __all__ = ["LiveRateController"]

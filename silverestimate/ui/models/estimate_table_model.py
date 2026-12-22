@@ -17,8 +17,10 @@ from PySide6.QtGui import QBrush, QColor, QFont
 
 from silverestimate.domain.estimate_entry import EstimateEntryRowState
 from silverestimate.domain.estimate_models import EstimateLineCategory
+from silverestimate.services.estimate_calculator import with_calculated_amounts
 from silverestimate.ui.estimate_entry_logic.column_specs import (
     NUMERIC_COLUMNS,
+    ROW_RECALCULATION_COLUMNS,
     column_count,
     header_for_column,
     is_editable_column,
@@ -253,7 +255,10 @@ class EstimateTableModel(QAbstractTableModel):
                     if new_code == old_row.code
                     else 0,
                     tunch=old_row.tunch if new_code == old_row.code else None,
-                    line_key=old_row.line_key if new_code.strip() else "",
+                    # An old line whose code was lost stays the same line.
+                    line_key=old_row.line_key
+                    if new_code.strip() or new_code == old_row.code
+                    else "",
                 )
             elif col == COL_ITEM_NAME:
                 new_row = replace(old_row, name=str(value) if value is not None else "")
@@ -292,12 +297,14 @@ class EstimateTableModel(QAbstractTableModel):
             else:
                 return False
 
-            # For unchanged Code cells, skip emitting change signals to avoid
-            # retriggering item lookup and overwriting manual row overrides.
-            # Other unchanged editable cells still emit signals so Enter/Tab
-            # navigation keeps moving forward through the row.
-            if col == COL_CODE and new_row == old_row:
+            # Passing through a cell changes nothing: no item lookup over manual
+            # values, and no recalculation of an old line's recorded amounts.
+            if new_row == old_row:
                 return True
+            # Stored together, so no row can hold a new weight or rate beside
+            # the amounts of the old one.
+            if col in ROW_RECALCULATION_COLUMNS:
+                new_row = with_calculated_amounts(new_row)
 
             # Store old value for detailed signal
             old_value = self.data(index, Qt.ItemDataRole.DisplayRole)
@@ -306,9 +313,7 @@ class EstimateTableModel(QAbstractTableModel):
             self._rows[row_idx] = new_row
 
             # Emit standard signal
-            self.dataChanged.emit(
-                index, index, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole]
-            )
+            self._emit_row_changed(row_idx)
 
             # Emit detailed signal with row, column, old and new values
             self.data_changed_detailed.emit(row_idx, col, old_value, value)
@@ -396,14 +401,22 @@ class EstimateTableModel(QAbstractTableModel):
         if row_data.wage_type == normalized:
             return True
 
-        self._rows[row_idx] = replace(row_data, wage_type=normalized)
-        pieces_index = self.index(row_idx, COL_PIECES)
+        self._rows[row_idx] = with_calculated_amounts(
+            replace(row_data, wage_type=normalized)
+        )
+        self._emit_row_changed(row_idx)
+        return True
+
+    def recalculate_row(self, row_idx: int) -> None:
+        """Work out net, fine and labour again from the row's own values."""
+        self.set_row(row_idx, with_calculated_amounts(self._rows[row_idx]))
+
+    def _emit_row_changed(self, row_idx: int) -> None:
         self.dataChanged.emit(
-            pieces_index,
-            pieces_index,
+            self.index(row_idx, 0),
+            self.index(row_idx, self.columnCount() - 1),
             [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole],
         )
-        return True
 
     # Custom methods for managing rows
 
@@ -486,16 +499,7 @@ class EstimateTableModel(QAbstractTableModel):
             return False
 
         self._rows[row_idx] = row_data
-
-        # Emit dataChanged for the entire row
-        left_index = self.index(row_idx, 0)
-        right_index = self.index(row_idx, self.columnCount() - 1)
-        self.dataChanged.emit(
-            left_index,
-            right_index,
-            [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole],
-        )
-
+        self._emit_row_changed(row_idx)
         return True
 
     def get_all_rows(self) -> list[EstimateEntryRowState]:
@@ -516,13 +520,7 @@ class EstimateTableModel(QAbstractTableModel):
             changed_rows.append(row_idx)
 
         for row_idx in changed_rows:
-            left_index = self.index(row_idx, 0)
-            right_index = self.index(row_idx, self.columnCount() - 1)
-            self.dataChanged.emit(
-                left_index,
-                right_index,
-                [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole],
-            )
+            self._emit_row_changed(row_idx)
 
     def set_all_rows(self, rows: list[EstimateEntryRowState]) -> None:
         """Set all rows at once.

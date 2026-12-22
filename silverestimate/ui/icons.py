@@ -74,7 +74,6 @@ _ICON_SPECS: Final[dict[str, IconSpec]] = {
     "history": IconSpec("history"),
     "return_mode": IconSpec("return"),
     "bar_mode": IconSpec("weight"),
-    "reset_layout": IconSpec("columns"),
     "user_interface": IconSpec("monitor"),
     "live_rates": IconSpec("chart"),
     "printing": IconSpec("printer"),

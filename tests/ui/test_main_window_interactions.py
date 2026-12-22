@@ -259,8 +259,7 @@ class StubLiveRateController:
         self.initialize_called = False
         self.shutdown_called = False
         self.refresh_calls = 0
-        self.visibility_calls = 0
-        self.timer_calls = 0
+        self.settings_calls = 0
         StubLiveRateController.instances.append(self)
 
     def initialize(self) -> None:
@@ -272,12 +271,8 @@ class StubLiveRateController:
     def refresh_now(self) -> None:
         self.refresh_calls += 1
 
-    def apply_visibility_settings(self) -> bool:
-        self.visibility_calls += 1
-        return True
-
-    def apply_timer_settings(self, **_) -> None:
-        self.timer_calls += 1
+    def apply_settings(self) -> None:
+        self.settings_calls += 1
 
 
 @pytest.fixture
@@ -302,11 +297,6 @@ def main_window_fixture(qtbot, qt_app, settings_stub, monkeypatch):
     monkeypatch.setattr(
         "silverestimate.ui.estimate_entry.EstimateEntryWidget.confirm_exit",
         lambda self: True,
-    )
-    monkeypatch.setattr(
-        "silverestimate.ui.estimate_entry_table_controller."
-        "EstimateEntryTableController._safe_edit_item",
-        lambda self, *_: None,
     )
 
     db = FakeDbManager()
@@ -472,11 +462,8 @@ def test_main_window_startup_sets_up_estimate_view(main_window_fixture, qt_app, 
     assert widget.delete_estimate_button.accessibleName() == "Delete Estimate"
 
     # Public helpers delegate to controller.
-    window.reconfigure_rate_visibility_from_settings()
-    assert live_rate.visibility_calls == 1
-
-    window.reconfigure_rate_timer_from_settings()
-    assert live_rate.timer_calls == 1
+    window.reconfigure_live_rate_from_settings()
+    assert live_rate.settings_calls == 1
 
     # Closing should invoke live-rate shutdown and database close.
     window.close()
@@ -535,15 +522,11 @@ def test_user_entry_updates_totals_and_save_snapshot(main_window_fixture, qtbot)
     )
 
     # Populate user-editable values.
-    widget.current_row = 0
     table.set_cell_text(0, COL_GROSS, "10")
     table.set_cell_text(0, COL_POLY, "0.5")
     table.set_cell_text(0, COL_PURITY, "92.5")
     table.set_cell_text(0, COL_WAGE_RATE, "12")
 
-    # Trigger chained calculations (net, fine, wage, totals).
-    widget.totals_controller.calculate_net_weight()
-    widget.totals_controller.calculate_totals()
     qtbot.waitUntil(
         lambda: table.get_cell_text(0, COL_WAGE_AMT).strip() not in {"", "0", "0.0"},
         timeout=1500,
@@ -603,3 +586,43 @@ def test_a_toast_does_not_follow_the_user_to_another_screen(main_window_fixture,
     window.stack.currentChanged.emit(window.stack.currentIndex())
     assert not window.status_toast.isVisible()
     window.close()
+
+
+@pytest.mark.parametrize("close_anyway", [True, False])
+def test_a_failed_unsaved_work_check_asks_before_closing(
+    main_window_fixture, monkeypatch, close_anyway
+):
+    window, db = main_window_fixture["window"], main_window_fixture["db"]
+    asked = []
+
+    def fail():
+        raise RuntimeError("check failed")
+
+    monkeypatch.setattr(window.estimate_widget, "confirm_exit", fail)
+    monkeypatch.setattr(
+        "silverestimate.ui.main_window.ask",
+        lambda _parent, **texts: asked.append(texts["heading"]) or close_anyway,
+    )
+    assert window.close() is close_anyway
+    assert asked == ["Could not check for unsaved work."]
+    assert db.closed is close_anyway
+
+
+def test_closing_after_a_restore_stops_autosave_first_and_asks_nothing(
+    main_window_fixture, monkeypatch
+):
+    window, db = main_window_fixture["window"], main_window_fixture["db"]
+    order = []
+    monkeypatch.setattr(
+        window.estimate_widget, "confirm_exit", lambda: pytest.fail("must not ask")
+    )
+    monkeypatch.setattr(
+        window.estimate_widget, "stop_background_work", lambda: order.append("stopped")
+    )
+    monkeypatch.setattr(
+        "silverestimate.ui.main_window.QMessageBox.information",
+        lambda *args: order.append(args[1]),
+    )
+    window.close_after_restore()
+    assert order[:2] == ["stopped", "Backup Restored"]
+    assert db.closed

@@ -66,8 +66,10 @@ def test_worker_error_returns_only_after_thread_stops(qtbot):
     assert not dialog._worker.isRunning()
 
 
-def make_page(qtbot, database):
-    actions = DataManagementActions(*(lambda: None for _ in range(5)))
+def make_page(qtbot, database, close_after_restore=lambda: None):
+    actions = DataManagementActions(
+        *(lambda: None for _ in range(5)), close_after_restore=close_after_restore
+    )
     owner = threading.get_ident()
 
     def provider():
@@ -92,7 +94,9 @@ def test_backup_timestamp_changes_only_after_success(
         calls.append((path, threading.get_ident()))
         if not succeeded:
             raise OSError("disk full")
-        return SimpleNamespace(message="Validated", path=path)
+        return SimpleNamespace(
+            status=SimpleNamespace(name="SUCCESS"), message="Validated", path=path
+        )
 
     page = make_page(qtbot, SimpleNamespace(create_encrypted_backup=backup))
     module = "silverestimate.ui.settings_data_page"
@@ -120,9 +124,10 @@ def test_page_rejects_duplicate_maintenance(qtbot, settings_stub):
     assert "already active" in result.message
 
 
-def test_controller_does_not_report_failed_maintenance_as_success():
+@pytest.mark.parametrize("status", [None, "ROLLED_BACK"])
+def test_controller_reports_only_a_confirmed_result_as_success(status):
     outcome = SimpleNamespace(
-        status=SimpleNamespace(name="RECOVERY_REQUIRED"), message="Failed"
+        status=status and SimpleNamespace(name=status), message="Failed"
     )
     result = SettingsDataController._maintenance_result(outcome, "backup")
     assert isinstance(result, DataActionResult)
@@ -138,9 +143,9 @@ def test_real_settings_backup_restore_round_trip(
     path = tmp_path / "live.db"
     backup = tmp_path / "backup.sedbbackup"
     db = DatabaseManager(str(path), "password", device_secret=b"S" * 32)
-    page = make_page(qtbot, db)
-    module = "silverestimate.ui.settings_data_page"
     messages = []
+    page = make_page(qtbot, db, lambda: messages.append("Closing"))
+    module = "silverestimate.ui.settings_data_page"
     monkeypatch.setattr(
         f"{module}.QFileDialog.getSaveFileName", lambda *a: (str(backup), "")
     )
@@ -152,7 +157,7 @@ def test_real_settings_backup_restore_round_trip(
         f"{module}.QMessageBox.information", lambda *a: messages.append(a[1])
     )
     monkeypatch.setattr(
-        f"{module}.QMessageBox.critical", lambda *a: pytest.fail(str(a))
+        f"{module}.QMessageBox.critical", lambda *a: messages.append(a[1])
     )
     try:
         db.conn.execute("INSERT INTO items(code,name) VALUES('A','Before')")
@@ -160,9 +165,16 @@ def test_real_settings_backup_restore_round_trip(
         page._create_database_backup()
         db.conn.execute("UPDATE items SET name='After'")
         db.conn.commit()
-        page._stage_database_restore()
-        assert db.conn.execute("SELECT name FROM items").fetchone()[0] == "After"
-        assert messages == ["Backup Created", "Restore Ready"]
+        page._restore_database()
+        # The app only has to close; the data is already the backup's.
+        assert db.conn.execute("SELECT name FROM items").fetchone()[0] == "Before"
+        assert messages == ["Backup Created", "Closing"]
+
+        backup.write_bytes(b"damaged")
+        confirmations.type_text("password")
+        page._restore_database()
+        assert messages[2:] == ["Backup Not Restored"]
+        assert db.conn.execute("SELECT name FROM items").fetchone()[0] == "Before"
     finally:
         db.close()
     reopened = DatabaseManager(str(path), "password", device_secret=b"S" * 32)
@@ -170,3 +182,28 @@ def test_real_settings_backup_restore_round_trip(
         assert reopened.conn.execute("SELECT name FROM items").fetchone()[0] == "Before"
     finally:
         reopened.close()
+
+
+def test_restore_counts_as_done_when_only_reopening_fails(
+    qtbot, settings_stub, tmp_path, monkeypatch, confirmations
+):
+    from silverestimate.persistence.database_maintenance import DatabaseMaintenanceJob
+    from silverestimate.persistence.database_manager import DatabaseManager
+
+    del settings_stub
+    db = DatabaseManager(str(tmp_path / "live.db"), "password", device_secret=b"S" * 32)
+    db.create_encrypted_backup(tmp_path / "backup.sedbbackup")
+    closing = []
+    page = make_page(qtbot, db, lambda: closing.append(True))
+
+    def fail(job):
+        raise RuntimeError("Could not reopen the database after maintenance.")
+
+    monkeypatch.setattr(DatabaseMaintenanceJob, "resume_owner", fail)
+    monkeypatch.setattr(
+        "silverestimate.ui.settings_data_page.QFileDialog.getOpenFileName",
+        lambda *a: (str(tmp_path / "backup.sedbbackup"), ""),
+    )
+    confirmations.type_text("password")
+    page._restore_database()
+    assert closing == [True]

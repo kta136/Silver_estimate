@@ -104,16 +104,6 @@ class VoucherToolbar(QWidget):
         self.mode_selector.installEventFilter(self)
         self._fit_mode_labels()
 
-        self.status_message_label = QLabel("")
-        self.status_message_label.setObjectName("EstimateStatusLabel")
-        self.status_message_label.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
-        self.status_message_label.setSizePolicy(
-            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
-        )
-        self.status_message_label.hide()
-
         self.voucher_label = self._field_label("Voucher")
         self.voucher_edit = QLineEdit()
         self.voucher_edit.setObjectName("VoucherNumberEdit")

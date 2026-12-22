@@ -324,3 +324,100 @@ def test_history_opened_from_the_list_screen_goes_back_to_it(
         workspace.shutdown()
 
     assert seen == ["Back to List"]
+
+
+def _show_bars(qtbot, dialog):
+    dialog.view_combo.setCurrentIndex(1)
+    qtbot.waitUntil(lambda: dialog.bars_model.rowCount() == 7)
+
+
+def _weights(dialog):
+    model = dialog.bars_model
+    return sorted(model.row_payload(i)["weight"] for i in range(model.rowCount()))
+
+
+def test_bar_weight_filter_matches_first_digits_like_the_list_screen(history, qtbot):
+    dialog, *_ = history
+    _show_bars(qtbot, dialog)
+
+    dialog.weight_edit.setText("40")
+    qtbot.waitUntil(lambda: _weights(dialog) == [40, 40, 40.25, 402.5])
+    dialog.weight_edit.setText("40.")
+    qtbot.waitUntil(lambda: _weights(dialog) == [40, 40, 40.25])
+    dialog.weight_edit.setText("40.25")
+    qtbot.waitUntil(lambda: _weights(dialog) == [40.25])
+
+
+def test_a_mistyped_bar_weight_shows_a_message_and_no_bars(history, qtbot):
+    dialog, *_ = history
+    _show_bars(qtbot, dialog)
+
+    dialog.weight_edit.setText("4o")
+
+    qtbot.waitUntil(lambda: dialog.bars_model.rowCount() == 0)
+    assert "Enter a weight" in dialog.status_label.text()
+    assert not dialog._loading[1]
+
+    dialog.weight_edit.setText("10")
+    qtbot.waitUntil(lambda: _weights(dialog) == [10])
+    assert "Enter a weight" not in dialog.status_label.text()
+
+
+def test_there_is_no_filter_for_a_status_no_bar_can_have(history):
+    dialog, *_ = history
+
+    options = [
+        dialog.status_combo.itemText(i) for i in range(dialog.status_combo.count())
+    ]
+    assert "Sold" not in options
+    assert "Issued" in options
+
+
+def test_copy_without_a_selection_leaves_the_clipboard_alone(history, qtbot):
+    dialog, *_ = history
+    _show_bars(qtbot, dialog)
+    dialog.bars_table.clearSelection()
+    QApplication.clipboard().setText("something else")
+
+    dialog.copy_selected_rows(dialog.bars_table)
+
+    assert QApplication.clipboard().text() == "something else"
+
+
+def test_a_failed_reopen_says_why(history, qtbot, confirmations):
+    dialog, db, _, issued = history
+    open_issued(qtbot, dialog, issued)
+    # Reopened elsewhere in the meantime.
+    assert db.reactivate_silver_bar_list(issued.list_id).succeeded
+    reason = db.reactivate_silver_bar_list(issued.list_id).failure.message
+    confirmations.answer("Reopen List")
+
+    dialog.reactivate_list()
+
+    assert reason in dialog.detail_status.text() + dialog.status_label.text()
+    assert dialog.selected_list_id is None
+
+
+def test_find_in_history_opens_on_the_bars_with_the_typed_weight(
+    history, qtbot, monkeypatch
+):
+    _, db, _, _ = history
+    workspace = SilverBarWidget(db)
+    qtbot.addWidget(workspace)
+    seen = []
+
+    def watch(dialog):
+        qtbot.waitUntil(lambda: dialog.bars_model.rowCount() > 0)
+        seen.append((dialog.view_combo.currentIndex(), _weights(dialog)))
+        dialog.close()
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(SilverBarHistoryDialog, "exec", watch)
+    try:
+        # Both bars of 40 g are in lists, so the screen itself finds neither.
+        workspace.weight_search_edit.setText("40.0")
+        workspace.find_in_history_button.click()
+    finally:
+        workspace.shutdown()
+
+    assert seen == [(1, [40, 40])]

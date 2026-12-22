@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from PySide6.QtPrintSupport import QPrinterInfo
 from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QSpinBox
@@ -14,8 +14,8 @@ from silverestimate.infrastructure.settings import (
 from silverestimate.ui.print_page_settings import (
     DEFAULT_ORIENTATION,
     DEFAULT_PAGE_SIZE,
+    DEFAULT_PREVIEW_ZOOM,
     DEFAULT_PRINT_MARGINS,
-    PrintPageSettings,
     load_print_page_settings,
     save_print_page_settings,
     serialize_margins,
@@ -26,7 +26,8 @@ from silverestimate.ui.print_page_settings import (
 
 LOGGER = logging.getLogger(__name__)
 
-DEFAULT_PREVIEW_ZOOM = 1.25
+# Saved together: a paper name means nothing without its own dimensions.
+_PAGE_SIZE_FIELDS = ("page_size", "page_size_name", "page_width_mm", "page_height_mm")
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,7 @@ class SettingsPrintController:
 
     def __init__(self, settings: SettingsStore):
         self._settings = as_settings_store(settings)
+        self._shown_state: PrintSettingsState | None = None
 
     def load_state(self) -> PrintSettingsState:
         page_settings = load_print_page_settings(self._settings)
@@ -82,10 +84,13 @@ class SettingsPrintController:
         widgets.preview_zoom_spin.setValue(state.preview_zoom)
 
         idx_printer = widgets.printer_combo.findData(state.default_printer)
-        if idx_printer >= 0:
-            widgets.printer_combo.setCurrentIndex(idx_printer)
-        elif widgets.printer_combo.count() > 0:
-            widgets.printer_combo.setCurrentIndex(0)
+        if idx_printer < 0:
+            # Keep a disconnected printer selected, so saving does not lose it.
+            widgets.printer_combo.addItem(
+                f"{state.default_printer} (not available)", state.default_printer
+            )
+            idx_printer = widgets.printer_combo.count() - 1
+        widgets.printer_combo.setCurrentIndex(idx_printer)
 
         idx_page_size = widgets.page_size_combo.findText(state.page_size)
         if idx_page_size < 0 and state.page_width_mm > 0 and state.page_height_mm > 0:
@@ -105,11 +110,28 @@ class SettingsPrintController:
         if idx_orientation >= 0:
             widgets.orientation_combo.setCurrentIndex(idx_orientation)
 
+        self._shown_state = self.state_from_ui(widgets)
         return state
 
     def save_from_ui(self, widgets: PrintSettingsWidgets) -> PrintSettingsState:
+        """Save only what differs from the values the page was showing."""
         state = self.state_from_ui(widgets)
-        self.save_state(state)
+        shown = self._shown_state
+        changed = {
+            name: getattr(state, name)
+            for name in ("margins", "default_printer", "orientation")
+            if shown is None or getattr(state, name) != getattr(shown, name)
+        }
+        if shown is None or state.page_size != shown.page_size:
+            changed |= {name: getattr(state, name) for name in _PAGE_SIZE_FIELDS}
+        if changed:
+            save_print_page_settings(
+                self._settings,
+                replace(load_print_page_settings(self._settings), **changed),
+            )
+        if shown is None or state.preview_zoom != shown.preview_zoom:
+            self._settings.set(SettingsKey.PRINT_PREVIEW_ZOOM, state.preview_zoom)
+        self._shown_state = state
         return state
 
     def state_from_ui(self, widgets: PrintSettingsWidgets) -> PrintSettingsState:
@@ -148,22 +170,6 @@ class SettingsPrintController:
         )
         self.validate_state(state)
         return state
-
-    def save_state(self, state: PrintSettingsState) -> None:
-        self.validate_state(state)
-        save_print_page_settings(
-            self._settings,
-            PrintPageSettings(
-                margins=state.margins,
-                default_printer=state.default_printer,
-                page_size=state.page_size,
-                page_size_name=state.page_size_name,
-                page_width_mm=state.page_width_mm,
-                page_height_mm=state.page_height_mm,
-                orientation=state.orientation,
-            ),
-        )
-        self._settings.set(SettingsKey.PRINT_PREVIEW_ZOOM, float(state.preview_zoom))
 
     @staticmethod
     def validate_state(state: PrintSettingsState) -> None:

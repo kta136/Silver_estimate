@@ -20,7 +20,6 @@ from PySide6.QtWidgets import (
 )
 
 from silverestimate.infrastructure import logger as application_logger
-from silverestimate.infrastructure.app_constants import LOG_DIR
 from silverestimate.infrastructure.settings import (
     SettingsKey,
     SettingsStore,
@@ -96,7 +95,9 @@ class SettingsLoggingController:
                 "Manual log cleanup initiated for files older than %s days",
                 days,
             )
-            removed_count = application_logger.cleanup_old_logs(max_age_days=days)
+            removed_count = application_logger.cleanup_old_logs(
+                application_logger.active_log_dir(), max_age_days=days
+            )
             LOGGER.info(
                 "Manual log cleanup completed: removed %s files",
                 removed_count,
@@ -355,10 +356,8 @@ class LoggingSettingsPage(QWidget):
 
 
 def _open_logs_folder() -> bool:
-    try:
-        return QDesktopServices.openUrl(QUrl.fromLocalFile(str(LOG_DIR)))
-    except Exception:
-        return QDesktopServices.openUrl(QUrl.fromLocalFile("logs"))
+    folder = application_logger.active_log_dir().resolve()
+    return QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
 
 __all__ = [

@@ -59,8 +59,8 @@ def _make_main_window(estimate_layout, *, db=None):
         delete_all_estimates=lambda: None,
         delete_vouchers_by_range=lambda: None,
         delete_all_data=lambda: None,
-        reconfigure_rate_visibility_from_settings=lambda: True,
-        reconfigure_rate_timer_from_settings=lambda: True,
+        close_after_restore=lambda: None,
+        reconfigure_live_rate_from_settings=lambda: None,
         db=db or object(),
     )
 
@@ -221,7 +221,58 @@ def test_settings_dialog_uses_defaults_for_invalid_print_settings(
         assert dialog.print_page.preview_zoom_spin.value() == 1.25
         assert dialog.print_page.page_size_combo.currentText() == "A4"
         assert dialog.print_page.orientation_combo.currentText() == "Landscape"
-        assert dialog.print_page.printer_combo.currentData() == ""
+        # The saved printer is off, not invalid: the page says so and keeps it.
+        printer_combo = dialog.print_page.printer_combo
+        assert printer_combo.currentText() == "Missing Printer (not available)"
+        assert printer_combo.currentData() == "Missing Printer"
+    finally:
+        dialog.deleteLater()
+
+
+@pytest.mark.parametrize("change_margin", [False, True])
+def test_settings_apply_leaves_untouched_print_settings_alone(
+    qtbot, qt_app, monkeypatch, settings_stub, change_margin
+):
+    del qt_app, settings_stub
+    settings = get_app_settings()
+    settings.setValue("print/default_printer", "Missing Printer")
+    settings.setValue("print/preview_zoom", 1.2345)
+    settings.setValue("print/page_size", "Counter Slip")
+    settings.setValue("print/page_size_name", "Counter Slip")
+    settings.setValue("print/page_width_mm", 120.0)
+    settings.setValue("print/page_height_mm", 190.0)
+    expected = {
+        key: settings.value(key)
+        for key in settings.allKeys()
+        if key.startswith("print/")
+    }
+    monkeypatch.setattr(
+        "silverestimate.ui.settings_print_controller.QPrinterInfo.availablePrinters",
+        lambda: [_PrinterStub("Counter Printer")],
+    )
+    monkeypatch.setattr(
+        "silverestimate.infrastructure.logger.reconfigure_logging", lambda: None
+    )
+    estimate_widget = types.SimpleNamespace(
+        apply_table_font_size=lambda size: True,
+        apply_breakdown_font_size=lambda size: True,
+        apply_final_calc_font_size=lambda size: True,
+    )
+    dialog = SettingsDialog(main_window_ref=_make_main_window(estimate_widget))
+    qtbot.addWidget(dialog)
+    try:
+        if change_margin:
+            dialog.print_page.margin_left_spin.setValue(15)
+            # Settings that belong together are stored together.
+            expected["print/margins"] = "15,2,10,2"
+            expected["print/orientation"] = "Landscape"
+
+        assert dialog.apply_settings() is True
+        assert {
+            key: settings.value(key)
+            for key in settings.allKeys()
+            if key.startswith("print/")
+        } == expected
     finally:
         dialog.deleteLater()
 

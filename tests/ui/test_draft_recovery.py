@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLineEdit, QMessageBox
 
 from silverestimate.domain.estimate_models import EstimateLineCategory
@@ -113,8 +114,11 @@ def test_recovery_choice_preserves_or_removes_only_copy(
     else:
         _draft(target)
         target.note_edit.setText("Another entry")
-        assert not target.draft_recovery.flush()
-        assert history_db.draft_repository.load() == before
+        # The new entry gets a recovery copy of its own beside the kept one.
+        assert target.draft_recovery.flush()
+        own = target.draft_recovery.token
+        assert history_db.draft_repository.load().token == own
+        assert history_db.draft_repository.load(exclude=own) == before
     assert history_db.get_estimate_by_voucher("DRAFT") is None
 
 
@@ -128,8 +132,11 @@ def test_corrupt_recovery_is_retained_for_explicit_discard(
     monkeypatch.setattr(recovery_module, "choose_recovery", lambda *a: "restore")
     monkeypatch.setattr(QMessageBox, "warning", lambda *a: None)
     target.draft_recovery.offer_recovery()
-    assert history_db.draft_repository.load() is not None
-    assert not target.draft_recovery.flush()
+    assert history_db.draft_repository.load().token == "token"
+    # The damaged copy waits aside while new typing gets its own.
+    _draft(target)
+    assert target.draft_recovery.flush()
+    assert target.draft_recovery.discard_current()
     monkeypatch.setattr(recovery_module, "choose_recovery", lambda *a: "discard")
     target.draft_recovery.offer_recovery()
     assert history_db.draft_repository.load() is None
@@ -271,3 +278,78 @@ def test_close_cancels_pending_recovery_start(
     widget.show()
     qtbot.waitUntil(lambda: bool(calls))
     assert widget.draft_recovery._timer.isActive()
+
+
+def test_backing_out_of_a_restore_keeps_autosave_working(
+    history_db, make_estimate_widget, monkeypatch, confirmations
+):
+    assert history_db.draft_repository.write("old", "1", "{}", expected_token=None)
+    assert history_db.draft_repository.keep("old")
+    widget = make_estimate_widget(history_db)
+    _draft(widget)
+    assert widget.draft_recovery.flush()
+    record = history_db.draft_repository.load(exclude=widget.draft_recovery.token)
+    monkeypatch.setattr(recovery_module, "choose_recovery", lambda *a: "restore")
+    monkeypatch.setattr(recovery_module, "decode_draft", lambda payload: ({}, []))
+    confirmations.answer("Cancel")
+    widget.draft_recovery.offer_recovery()
+
+    widget.note_edit.setText("Typed after backing out")
+    assert widget.draft_recovery.flush()
+    own = widget.draft_recovery.token
+    assert "Typed after backing out" in history_db.draft_repository.load().payload
+    assert history_db.draft_repository.load(exclude=own) == record
+
+
+@pytest.mark.parametrize("leave", ["timer", "exit"])
+def test_an_edit_undone_with_escape_leaves_no_recovery_copy(
+    history_db, make_estimate_widget, qtbot, leave
+):
+    widget = make_estimate_widget(history_db)
+    _draft(widget)
+    assert widget.workflow_controller.save_estimate(continue_editing=True)
+    widget.show()
+    qtbot.waitExposed(widget)
+    table = widget.item_table
+    assert table.begin_cell_edit(0, COL_GROSS)
+    editor = table.focusWidget()
+    qtbot.keyClicks(editor, "25")
+    assert widget.draft_recovery.flush()
+    qtbot.keyClick(editor, Qt.Key.Key_Escape)
+    assert not widget.has_unsaved_changes()
+    if leave == "timer":
+        assert not widget.draft_recovery.flush()
+    else:
+        assert widget.workflow_controller.confirm_exit()
+    assert history_db.draft_repository.load() is None
+
+
+def test_restoring_right_after_escape_keeps_autosave_working(
+    history_db, make_estimate_widget, qtbot, monkeypatch
+):
+    author = make_estimate_widget(history_db)
+    _draft(author)
+    assert author.draft_recovery.flush()
+    old = author.draft_recovery.token
+    assert history_db.draft_repository.keep(old)
+    author.draft_recovery.stop()
+
+    widget = make_estimate_widget(history_db)
+    _draft(widget)
+    widget.voucher_edit.setText("77")
+    assert widget.workflow_controller.save_estimate(continue_editing=True)
+    widget.show()
+    qtbot.waitExposed(widget)
+    assert widget.item_table.begin_cell_edit(0, COL_GROSS)
+    editor = widget.item_table.focusWidget()
+    qtbot.keyClicks(editor, "25")
+    assert widget.draft_recovery.flush()
+    qtbot.keyClick(editor, Qt.Key.Key_Escape)
+
+    monkeypatch.setattr(recovery_module, "choose_recovery", lambda *a: "restore")
+    widget.draft_recovery.offer_recovery()
+    widget.note_edit.setText("Typed after restoring")
+    assert widget.draft_recovery.flush()
+    assert widget.draft_recovery.token == old
+    assert "Typed after restoring" in history_db.draft_repository.load().payload
+    assert history_db.draft_repository.load(exclude=old) is None

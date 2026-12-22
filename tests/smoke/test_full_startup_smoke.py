@@ -128,10 +128,7 @@ class _StubLiveRateController:
     def refresh_now(self) -> None:
         return None
 
-    def apply_visibility_settings(self) -> bool:
-        return True
-
-    def apply_timer_settings(self, **_kwargs) -> None:
+    def apply_settings(self) -> None:
         return None
 
 
@@ -635,13 +632,10 @@ def test_full_startup_smoke_with_seeded_database_and_screenshots(
         widget.voucher_edit.setText("100")
         widget.date_edit.setDate(QDate(2026, 1, 17))
         widget.note_edit.setText("Automated smoke estimate")
-        widget.current_row = 0
         table.set_cell_text(0, COL_GROSS, "10.000")
         table.set_cell_text(0, COL_POLY, "0.500")
         table.set_cell_text(0, COL_PURITY, "91.6")
         table.set_cell_text(0, COL_WAGE_RATE, "250")
-        widget.totals_controller.calculate_net_weight()
-        widget.totals_controller.calculate_totals()
         _wait_for(
             lambda: table.get_cell_text(0, COL_WAGE_AMT).strip() not in {"", "0"},
             qtbot,

@@ -259,7 +259,7 @@ class MainCommands(QObject):
             self._catalog_import_active = False
 
         item_master = getattr(self.main_window, "item_master_widget", None)
-        if item_master is not None and item_master.isVisible():
+        if item_master is not None:
             try:
                 item_master.load_items()
             except Exception as exc:

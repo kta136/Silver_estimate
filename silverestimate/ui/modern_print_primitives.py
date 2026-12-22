@@ -26,6 +26,10 @@ FINAL_BG = QColor("#1f2937")
 WHITE = QColor("#ffffff")
 
 
+class PrintLayoutError(ValueError):
+    """The report cannot fit the page with this font, paper and margins."""
+
+
 class PrintColumn(Protocol):
     """Structural column contract shared by semantic report layouts."""
 
@@ -69,14 +73,23 @@ class ModernPrintStyle:
     strong_pen: QPen
 
 
-def minimize_bottom_page_margin(printer: QPrinter) -> None:
-    """Use the printer's minimum supported bottom margin for Modern reports."""
+def open_bottom_margin(printer: QPrinter) -> Callable[[], None]:
+    """Use the printer's smallest bottom margin; call the result to undo that.
 
+    The caller keeps using the printer: a changed margin would show up in Page
+    Setup and in the next report.
+    """
     page_layout = printer.pageLayout()
     unit = page_layout.units()
+    own_margins = page_layout.margins(unit)
     margins = page_layout.margins(unit)
     margins.setBottom(page_layout.minimumMargins().bottom())
     printer.setPageMargins(margins, unit)
+
+    def restore() -> None:
+        printer.setPageMargins(own_margins, unit)
+
+    return restore
 
 
 def build_modern_print_style(
@@ -157,21 +170,40 @@ def paint_report[PageT](
     ``paginate`` receives the style and the page height; ``paint_page``
     receives the painter, one page, the style and the page width.
     """
-    base_font = resolve_print_font(print_font)
+    page_rect = printer.pageRect(QPrinter.Unit.DevicePixel)
+    page_width = max(1.0, float(page_rect.width()))
+    page_height = max(1.0, float(page_rect.height()))
+    style = build_modern_print_style(resolve_print_font(print_font), printer)
+    # Before the painter starts the job: a layout that does not fit must not
+    # leave a blank page behind.
+    pages = paginate(style, page_height)
     painter = QPainter()
     if not painter.begin(printer):
         raise RuntimeError(f"Could not initialize the {what} print painter.")
 
     try:
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-        page_rect = printer.pageRect(QPrinter.Unit.DevicePixel)
-        page_width = max(1.0, float(page_rect.width()))
-        page_height = max(1.0, float(page_rect.height()))
-        style = build_modern_print_style(base_font, printer)
-        for page_index, page in enumerate(paginate(style, page_height), start=1):
+        for page_index, page in enumerate(pages, start=1):
             if page_index > 1 and not printer.newPage():
                 raise RuntimeError("Could not create another print page.")
             paint_page(painter, page, style, page_width)
+    finally:
+        painter.end()
+
+
+def paint_notice(printer: QPrinter, text: str) -> None:
+    """Write a message on the page where a preview has no report to show."""
+    painter = QPainter()
+    if not painter.begin(printer):
+        return
+    try:
+        painter.setFont(QFont(MODERN_ESTIMATE_FORMAT_SPEC.font_family, 12))
+        page_rect = printer.pageRect(QPrinter.Unit.DevicePixel)
+        painter.drawText(
+            QRectF(0.0, 0.0, page_rect.width(), page_rect.height()),
+            Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+            text,
+        )
     finally:
         painter.end()
 
@@ -430,6 +462,7 @@ __all__ = [
     "FINAL_BG",
     "MUTED_TEXT",
     "ModernPrintStyle",
+    "PrintLayoutError",
     "PrintAlignment",
     "PrintColumn",
     "SECTION_BG",
@@ -441,7 +474,8 @@ __all__ = [
     "draw_report_header",
     "draw_table_row",
     "draw_text",
-    "minimize_bottom_page_margin",
+    "open_bottom_margin",
+    "paint_notice",
     "paint_report",
     "report_header_height",
     "resolve_print_font",

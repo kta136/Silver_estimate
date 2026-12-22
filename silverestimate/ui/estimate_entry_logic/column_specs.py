@@ -48,7 +48,6 @@ class EstimateColumnSpec:
     auto_edit: bool = False
     blank_zero_editor: bool = False
     recalculates_row: bool = False
-    auto_advance_after_edit: bool = False
     tooltip: str = ""
 
 
@@ -87,7 +86,6 @@ ESTIMATE_TABLE_COLUMN_SPECS: Final[tuple[EstimateColumnSpec, ...]] = (
         auto_edit=True,
         blank_zero_editor=True,
         recalculates_row=True,
-        auto_advance_after_edit=True,
     ),
     EstimateColumnSpec(
         COL_POLY,
@@ -102,7 +100,6 @@ ESTIMATE_TABLE_COLUMN_SPECS: Final[tuple[EstimateColumnSpec, ...]] = (
         auto_edit=True,
         blank_zero_editor=True,
         recalculates_row=True,
-        auto_advance_after_edit=True,
     ),
     EstimateColumnSpec(
         COL_NET_WT,
@@ -128,7 +125,6 @@ ESTIMATE_TABLE_COLUMN_SPECS: Final[tuple[EstimateColumnSpec, ...]] = (
         navigation_order=3,
         auto_edit=True,
         recalculates_row=True,
-        auto_advance_after_edit=True,
     ),
     EstimateColumnSpec(
         COL_WAGE_RATE,
@@ -143,7 +139,6 @@ ESTIMATE_TABLE_COLUMN_SPECS: Final[tuple[EstimateColumnSpec, ...]] = (
         navigation_order=4,
         auto_edit=True,
         recalculates_row=True,
-        auto_advance_after_edit=True,
     ),
     EstimateColumnSpec(
         COL_PIECES,
@@ -263,15 +258,6 @@ def is_editable_column(column: int) -> bool:
 
 def is_auto_edit_column(column: int) -> bool:
     return column in AUTO_EDIT_COLUMNS
-
-
-def is_row_recalculation_column(column: int) -> bool:
-    return column in ROW_RECALCULATION_COLUMNS
-
-
-def should_auto_advance_after_edit(column: int) -> bool:
-    spec = get_column_spec(column)
-    return bool(spec and spec.auto_advance_after_edit)
 
 
 def column_uses_blank_zero_editor(column: int) -> bool:

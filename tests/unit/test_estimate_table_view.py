@@ -157,7 +157,6 @@ def test_context_menu_actions_have_icons(table_view, monkeypatch):
     assert [text for text, _icon in captured["actions"] if text] == [
         "Delete Current Row\tCtrl+D",
         "Estimate History...\tCtrl+H",
-        "Reset Column Layout",
     ]
     for text, icon in captured["actions"]:
         if text:

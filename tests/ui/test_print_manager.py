@@ -11,6 +11,10 @@ from PySide6.QtPrintSupport import QPrinter
 from silverestimate.infrastructure.settings import get_app_settings
 from silverestimate.ui.estimate_print_document import EstimatePrintDocument
 from silverestimate.ui.print_manager import PrintManager
+from silverestimate.ui.print_preview_output import (
+    PrintOutputService,
+    PrintOutputStatus,
+)
 from silverestimate.ui.silver_bar_print_document import SilverBarListPrintDocument
 from tests.factories import multi_section_print_estimate
 
@@ -445,12 +449,146 @@ def test_preview_print_font_change_updates_manager_and_persists(
     manager._set_print_font(selected_font)
 
     settings = get_app_settings()
-    assert manager.print_font is active_font
-    assert active_font.pointSizeF() == pytest.approx(12.5)
-    assert active_font.bold()
+    assert manager.print_font.family() == "Arial"
+    assert manager.print_font.pointSizeF() == pytest.approx(12.5)
+    assert manager.print_font.bold()
     assert settings.value("font/family") == "Arial"
     assert settings.value("font/size_float") == 12.5
     assert settings.value("font/bold") is True
+
+
+def test_a_font_chosen_in_one_report_applies_to_the_other_at_once(
+    qt_app, settings_stub
+):
+    del qt_app, settings_stub
+    # The main window keeps the font it started with and passes it for estimates;
+    # bar lists pass none.
+    font_at_startup = QFont("Arial", 8)
+    chosen = QFont("Courier New", 12)
+    chosen.setBold(True)
+
+    PrintManager(_DbStub())._set_print_font(chosen)
+
+    for manager in (
+        PrintManager(_DbStub(), print_font=font_at_startup),
+        PrintManager(_DbStub()),
+    ):
+        assert manager.print_font.family() == "Courier New"
+        assert manager.print_font.pointSizeF() == pytest.approx(12)
+        assert manager.print_font.bold()
+
+
+def _bar_list_document(count: int = 3) -> SilverBarListPrintDocument:
+    return SilverBarListPrintDocument.from_rows(
+        {"list_identifier": "LIST-001", "list_note": ""},
+        [{"weight": 10, "purity": 99, "fine_weight": 9.9}] * count,
+    )
+
+
+def test_painting_a_bar_list_leaves_the_printer_margins_alone(
+    qt_app, settings_stub, tmp_path
+):
+    del qt_app, settings_stub
+    _ensure_print_test_font()
+    manager = PrintManager(_DbStub(), print_font=QFont("Arial", 8))
+    printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+    printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+    printer.setOutputFileName(str(tmp_path / "bar-list-margins.pdf"))
+    printer.setPageMargins(QMarginsF(10, 11, 12, 13), QPageLayout.Unit.Millimeter)
+
+    manager._render_document(printer, _bar_list_document())
+
+    margins = printer.pageLayout().margins(QPageLayout.Unit.Millimeter)
+    assert [
+        round(value, 2)
+        for value in (margins.left(), margins.top(), margins.right(), margins.bottom())
+    ] == [10, 11, 12, 13]
+
+
+@pytest.mark.parametrize("report", ["estimate", "bar list"])
+def test_a_report_that_does_not_fit_prints_nothing_and_says_why(
+    qt_app, settings_stub, tmp_path, report
+):
+    del qt_app, settings_stub
+    _ensure_print_test_font()
+    manager = PrintManager(_DbStub(), print_font=QFont("Arial", 90))
+    if report == "estimate":
+        payload = manager.build_estimate_preview_payload(
+            "EST-PARITY-001", estimate_data=multi_section_print_estimate()
+        )
+    else:
+        payload = manager.build_silver_bar_list_preview_payload(
+            {"list_identifier": "LIST-001", "list_note": ""},
+            [{"weight": 10, "purity": 99, "fine_weight": 9.9}],
+        )
+    assert payload is not None
+    output_path = tmp_path / "refused.pdf"
+    printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+    printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+    printer.setOutputFileName(str(output_path))
+    service = PrintOutputService(
+        printer=printer,
+        render_document=manager._render_document,
+        printer_validator=lambda _printer: (True, ""),
+    )
+
+    printed = service.quick_print(payload)
+    exported = service.export_pdf(payload, str(tmp_path / "exported.pdf"))
+
+    for outcome in (printed, exported):
+        assert outcome.status is PrintOutputStatus.FAILED
+        assert "too small" in outcome.message
+        assert "smaller print font" in outcome.message
+    assert not output_path.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def _quick_print_with_saved_printer(monkeypatch, *, at_start, at_print):
+    """Quick print a bar list; ``at_*`` are the printers connected at each step.
+
+    Returns the outcome and the documents painted. Nothing reaches a printer.
+    """
+    connected = set(at_start)
+    monkeypatch.setattr(
+        "silverestimate.ui.print_page_settings.available_printer_names",
+        lambda: connected,
+    )
+    get_app_settings().setValue("print/default_printer", "Counter Printer")
+    manager = PrintManager(_DbStub())
+    painted = []
+    manager._render_document = lambda _printer, document: painted.append(document)
+    payload = manager.build_silver_bar_list_preview_payload(
+        {"list_identifier": "LIST-001", "list_note": ""}, []
+    )
+    assert payload is not None
+    connected.clear()
+    connected.update(at_print)
+    return manager.quick_print(payload), painted
+
+
+@pytest.mark.parametrize(
+    ("at_print", "reason"),
+    [
+        ((), "is no longer available"),
+        (("Counter Printer",), "Close it and open it again"),
+    ],
+    ids=["still missing", "reconnected"],
+)
+def test_quick_print_never_goes_to_a_printer_other_than_the_saved_one(
+    qt_app, settings_stub, monkeypatch, at_print, reason
+):
+    del qt_app, settings_stub
+    fallback = QPrinter().printerName() or "Other Printer"
+
+    outcome, painted = _quick_print_with_saved_printer(
+        monkeypatch, at_start={fallback}, at_print={fallback, *at_print}
+    )
+
+    assert outcome.status is PrintOutputStatus.VALIDATION_FAILED
+    assert "'Counter Printer'" in outcome.message
+    assert reason in outcome.message
+    assert painted == []
+    assert get_app_settings().value("print/default_printer") == "Counter Printer"
 
 
 def test_direct_estimate_painter_writes_readable_pdf(

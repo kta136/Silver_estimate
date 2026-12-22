@@ -28,7 +28,6 @@ from silverestimate.domain.silver_bar_workspace import (
     BarWeightCursor,
     normalize_weight_prefix,
 )
-from silverestimate.persistence.database_driver import dbapi as sqlite3
 
 if TYPE_CHECKING:
     from silverestimate.persistence.database_manager import DatabaseManager
@@ -82,6 +81,14 @@ def normalize_row_limit(limit: Any, *, default: int, minimum: int = 100) -> int:
         return max(int(minimum), int(default))
 
 
+def _register_weight_text(conn: Any) -> None:
+    """Let queries compare weights as the tables show them.
+
+    This matches the tables' HALF_UP representation, including legacy weights.
+    """
+    conn.create_function("bar_weight_text", 1, lambda n: fixed_decimal(n, 2))
+
+
 def _history_filters(
     voucher_term: str, weight_text: str, status_text: str
 ) -> tuple[list[str], list[Any]]:
@@ -96,14 +103,10 @@ def _history_filters(
         )
         params.extend([pattern, pattern])
 
-    normalized_weight = str(weight_text or "").strip()
-    if normalized_weight:
-        try:
-            weight_value = float(normalized_weight)
-            conditions.append("sb.weight = ?")
-            params.append(weight_value)
-        except TypeError, ValueError:
-            pass
+    if weight_text.strip():
+        # The first digits of the weight, as in the Silver Bars weight box.
+        conditions.append("bar_weight_text(sb.weight) LIKE ?")
+        params.append(normalize_weight_prefix(weight_text) + "%")
 
     normalized_status = str(status_text or "").strip()
     if normalized_status and normalized_status != "All Statuses":
@@ -132,7 +135,10 @@ def build_history_bars_query(
     after_date_added: str | None = None,
     after_bar_id: int | None = None,
 ) -> SqlStatement:
-    """Build the history search query used by the history dialog worker."""
+    """Build the history search query used by the history dialog worker.
+
+    Raises ``ValueError`` for weight text that is not the start of a weight.
+    """
 
     conditions, params = _history_filters(voucher_term, weight_text, status_text)
 
@@ -157,11 +163,7 @@ def build_history_bars_query(
     )
     # Substring filters scan once and test matching voucher IDs before display joins.
     # The date-order index otherwise causes costly random lookups for every bar.
-    if (
-        str(voucher_term or "").strip()
-        and "sb.weight = ?" not in conditions
-        and "sb.status = ?" not in conditions
-    ):
+    if str(voucher_term or "").strip() and "sb.status = ?" not in conditions:
         query = query.replace(
             "FROM silver_bars sb ", "FROM silver_bars sb NOT INDEXED "
         )
@@ -187,8 +189,7 @@ def search_weight_prefix(
                WHERE sb.status = 'In Stock' AND sb.list_id IS NULL"""
     params: list[Any] = []
     if prefix:
-        # Match the table's HALF_UP representation, including legacy weights.
-        conn.create_function("bar_weight_text", 1, lambda n: fixed_decimal(n, 2))
+        _register_weight_text(conn)
         query += " AND bar_weight_text(sb.weight) LIKE ?"
         params.append(prefix + "%")
     if cursor is not None:
@@ -246,9 +247,13 @@ class SilverBarQueryRepository(SilverBarRepositoryBase):
         estimate_voucher_no: Optional[str] = None,
         unassigned_only: bool = False,
     ) -> list[SilverBarRow]:
+        """Return matching bars, newest first.
+
+        A failed read raises: an empty result always means that no bar matches.
+        """
         cursor = self._cursor
         if not cursor:
-            return []
+            raise RuntimeError("No database connection.")
         query = (
             "SELECT sb.*, e.note AS estimate_note "
             "FROM silver_bars sb "
@@ -265,12 +270,8 @@ class SilverBarQueryRepository(SilverBarRepositoryBase):
         if unassigned_only:
             query += " AND sb.list_id IS NULL"
         query += " ORDER BY sb.date_added DESC, sb.bar_id DESC"
-        try:
-            cursor.execute(query, params)
-            return cast(list[SilverBarRow], cursor.fetchall())
-        except sqlite3.Error as exc:
-            self._logger.error("DB error getting silver bars: %s", exc, exc_info=True)
-            return []
+        cursor.execute(query, params)
+        return cast(list[SilverBarRow], cursor.fetchall())
 
 
 class SilverBarsSnapshotRepository:
@@ -377,6 +378,7 @@ class SilverBarsSnapshotRepository:
         )
         with closing(self._connect()) as conn:
             conn.execute("BEGIN")
+            _register_weight_text(conn)
             db_cursor = conn.cursor()
             total = None
             if include_total:

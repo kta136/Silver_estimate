@@ -1,7 +1,7 @@
 import pytest
 from PySide6.QtCore import QItemSelectionModel, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog, QLabel
+from PySide6.QtWidgets import QDialog, QLabel, QPushButton
 
 from silverestimate.ui.item_selection_dialog import ItemSelectionDialog
 
@@ -146,6 +146,41 @@ def test_enter_in_search_accepts_first_visible_match(qtbot, sample_items):
     picked = dialog.get_selected_item()
     assert picked is not None
     assert picked["code"] == "AD01"
+
+
+def test_enter_chooses_from_what_was_just_typed(qtbot, sample_items):
+    dialog = _make_dialog(qtbot, sample_items, term="")
+    dialog.search_edit.setText(sample_items[-1]["code"])
+    QTest.keyClick(dialog.search_edit, Qt.Key.Key_Return)
+    assert dialog.result() == dialog.DialogCode.Accepted
+    assert dialog.get_selected_item()["code"] == sample_items[-1]["code"]
+
+
+def test_enter_on_cancel_cancels(qtbot, sample_items):
+    dialog = _make_dialog(qtbot, sample_items)
+    dialog.show()
+    cancel = next(
+        button
+        for button in dialog.findChildren(QPushButton)
+        if button.text() == "Cancel"
+    )
+    accepted = []
+    dialog.accepted.connect(lambda: accepted.append(True))
+    cancel.setFocus()
+    QTest.keyClick(cancel, Qt.Key.Key_Return)
+    assert accepted == []
+    assert not dialog.isVisible()
+
+
+def test_enter_on_a_result_chooses_it(qtbot, sample_items):
+    dialog = _make_dialog(qtbot, sample_items, term="")
+    dialog.show()
+    _select_row(dialog, 1)
+    expected = _visible_codes(dialog)[1]
+    dialog.items_table.setFocus()
+    QTest.keyClick(dialog.items_table, Qt.Key.Key_Return)
+    assert dialog.result() == dialog.DialogCode.Accepted
+    assert dialog.get_selected_item()["code"] == expected
 
 
 def test_double_click_accepts_and_returns_payload(qtbot, sample_items):

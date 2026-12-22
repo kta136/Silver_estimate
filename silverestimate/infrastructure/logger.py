@@ -284,6 +284,14 @@ def backup_days_for(config):
     return DEFAULT_BACKUP_DAYS
 
 
+def active_log_dir() -> Path:
+    """Return the folder this process is writing to, which may be the fallback."""
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, logging.FileHandler):
+            return Path(handler.baseFilename).parent
+    return Path(get_log_config()["log_dir"])
+
+
 def reconfigure_logging():
     """
     Reconfigure the logging system based on current settings.
@@ -297,7 +305,7 @@ def reconfigure_logging():
     # Re-initialize logging with new settings
     root_logger = setup_logging(
         debug_mode=config["debug_mode"],
-        log_dir=config["log_dir"],
+        log_dir=str(active_log_dir()),
         enable_info=config["enable_info"],
         enable_error=config["enable_error"],
         enable_debug=config["enable_debug"],

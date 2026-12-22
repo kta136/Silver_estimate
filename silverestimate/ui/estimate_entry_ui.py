@@ -1,7 +1,11 @@
 #!/usr/bin/env python
-"""Estimate entry table delegates."""
+"""Estimate entry table delegates.
 
-from PySide6.QtCore import QEvent, QRect, Qt, QTimer, Signal
+A delegate commits what was typed and then says which way the user asked to go.
+It never decides the destination, and leaving a cell by mouse asks for nothing.
+"""
+
+from PySide6.QtCore import QEvent, QLocale, QRect, Qt, Signal
 from PySide6.QtGui import QDoubleValidator, QIntValidator
 from PySide6.QtWidgets import QLineEdit, QStyledItemDelegate
 
@@ -14,11 +18,62 @@ from .estimate_entry_logic.column_specs import (
 )
 
 
-class NumericDelegate(QStyledItemDelegate):
-    """Delegate that validates and normalizes numeric table cell input."""
+class _CellDelegate(QStyledItemDelegate):
+    """Turn the keys that finish a cell into one commit and one move."""
 
+    advance_requested = Signal()
     reverse_requested = Signal()
-    manual_row_navigation_requested = Signal()
+
+    def can_commit(self, editor: QLineEdit) -> bool:
+        return True
+
+    def _finish(self, editor: QLineEdit) -> None:
+        self.commitData.emit(editor)
+        self.closeEditor.emit(editor, QStyledItemDelegate.EndEditHint.NoHint)
+
+    def eventFilter(self, editor, event):
+        if event.type() != QEvent.Type.KeyPress or not isinstance(editor, QLineEdit):
+            return super().eventFilter(editor, event)
+        key = event.key()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
+            request = self.advance_requested
+        elif key == Qt.Key.Key_Backtab:
+            request = self.reverse_requested
+        else:
+            return super().eventFilter(editor, event)
+        if self.can_commit(editor):
+            self._finish(editor)
+            request.emit()
+        return True
+
+
+class _WholeNumberValidator(QIntValidator):
+    def fixup(self, text: str) -> str:
+        """Leave the text alone when the cell loses focus."""
+        return text
+
+
+class _DecimalValidator(QDoubleValidator):
+    def fixup(self, text: str) -> str:
+        """Leave the text alone when the cell loses focus.
+
+        Qt would round an old three-decimal weight here, and the line would then
+        be recalculated although nobody had changed it.
+        """
+        return text
+
+
+def _typing_locale() -> QLocale:
+    """The table's number format without digit grouping, which is only displayed."""
+    locale = QLocale(estimate_table_formatting.get_estimate_table_locale())
+    locale.setNumberOptions(
+        locale.numberOptions() | QLocale.NumberOption.RejectGroupSeparator
+    )
+    return locale
+
+
+class NumericDelegate(_CellDelegate):
+    """Delegate that validates and normalizes numeric table cell input."""
 
     # The editor's border, its side padding and a little room for the caret.
     _EDITOR_CHROME = 18
@@ -31,18 +86,18 @@ class NumericDelegate(QStyledItemDelegate):
 
     def createEditor(self, parent, option, index):
         editor = QLineEdit(parent)
-        editor.setProperty("modelIndex", index)
         self._style_editor(editor)
         col = index.column()
-        locale = estimate_table_formatting.get_estimate_table_locale()
+        locale = _typing_locale()
         spec = get_column_spec(col)
         validator: QIntValidator | QDoubleValidator
 
         if spec is not None and spec.precision == 0:
-            validator = QIntValidator(0, 999999, editor)
+            validator = _WholeNumberValidator(0, 999999, editor)
+            validator.setLocale(locale)
             editor.setValidator(validator)
         elif spec is not None and spec.precision is not None:
-            validator = QDoubleValidator(0.0, 999999.999, spec.precision, editor)
+            validator = _DecimalValidator(0.0, 999999.999, spec.precision, editor)
             validator.setNotation(QDoubleValidator.Notation.StandardNotation)
             validator.setLocale(locale)
             editor.setValidator(validator)
@@ -72,6 +127,7 @@ class NumericDelegate(QStyledItemDelegate):
             display_text = str(value) if value is not None else ""
 
         editor.setText(display_text)
+        editor.setProperty("openedWith", display_text)
         editor.selectAll()
 
     def setModelData(self, editor, model, index):
@@ -81,39 +137,25 @@ class NumericDelegate(QStyledItemDelegate):
 
         col = index.column()
         value = editor.text().strip()
-        locale = estimate_table_formatting.get_estimate_table_locale()
+        locale = _typing_locale()
         spec = get_column_spec(col)
 
-        if column_uses_blank_zero_editor(col):
-            if not value:
-                model.setData(index, 0.0, Qt.ItemDataRole.EditRole)
-            else:
-                double_val, ok = locale.toDouble(value)
-                if ok and double_val == 0.0:
-                    model.setData(index, 0.0, Qt.ItemDataRole.EditRole)
-                elif ok:
-                    model.setData(index, double_val, Qt.ItemDataRole.EditRole)
-                else:
-                    model.setData(index, 0.0, Qt.ItemDataRole.EditRole)
+        if value == editor.property("openedWith"):
             return
-
-        try:
-            if spec is not None and spec.precision == 0:
-                model.setData(
-                    index, int(value) if value else 0, Qt.ItemDataRole.EditRole
-                )
-            elif spec is not None and spec.precision is not None:
-                double_val, ok = locale.toDouble(value)
-                model.setData(
-                    index, double_val if ok else 0.0, Qt.ItemDataRole.EditRole
-                )
-            else:
-                model.setData(index, value, Qt.ItemDataRole.EditRole)
-        except ValueError:
-            if spec is not None and spec.precision == 0:
-                model.setData(index, 0, Qt.ItemDataRole.EditRole)
-            else:
-                model.setData(index, value, Qt.ItemDataRole.EditRole)
+        if not value:
+            # Weights show zero as blank; elsewhere an emptied cell keeps its value.
+            if column_uses_blank_zero_editor(col):
+                model.setData(index, 0.0, Qt.ItemDataRole.EditRole)
+            return
+        # Read the text by the same rules that allowed it to be typed. Text that
+        # is not a number changes nothing.
+        number: int | float
+        if spec is not None and spec.precision == 0:
+            number, ok = locale.toInt(value)
+        else:
+            number, ok = locale.toDouble(value)
+        if ok:
+            model.setData(index, number, Qt.ItemDataRole.EditRole)
 
     def updateEditorGeometry(self, editor, option, index):
         if isinstance(editor, QLineEdit):
@@ -137,35 +179,38 @@ class NumericDelegate(QStyledItemDelegate):
         left = max(0, cell.right() + 1 - width)
         editor.setGeometry(left, cell.y(), cell.right() + 1 - left, cell.height())
 
-    def eventFilter(self, editor, event):
-        if event.type() == QEvent.Type.KeyPress and isinstance(editor, QLineEdit):
-            index = editor.property("modelIndex")
-            if index and index.isValid():
-                col = index.column()
-                key = event.key()
-                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
-                    if column_uses_blank_zero_editor(col) and editor.text() == "":
-                        index.model().setData(index, 0.0, Qt.ItemDataRole.EditRole)
-                        self.closeEditor.emit(
-                            editor, QStyledItemDelegate.EndEditHint.SubmitModelCache
-                        )
-                        return True
-                elif key == Qt.Key.Key_Backspace and editor.text() == "":
-                    self.closeEditor.emit(
-                        editor, QStyledItemDelegate.EndEditHint.NoHint
-                    )
-                    QTimer.singleShot(0, self.reverse_requested.emit)
-                    return True
-                elif key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
-                    self.manual_row_navigation_requested.emit()
+    def can_commit(self, editor: QLineEdit) -> bool:
+        """Blank, a finished number, or an old value finer than can be typed now."""
+        text = editor.text().strip()
+        return (
+            not text
+            or text == editor.property("openedWith")
+            or editor.hasAcceptableInput()
+        )
 
+    def eventFilter(self, editor, event):
+        if (
+            event.type() == QEvent.Type.FocusOut
+            and event.reason() != Qt.FocusReason.PopupFocusReason
+            and isinstance(editor, QLineEdit)
+            and not editor.text().strip()
+        ):
+            # Qt keeps only finished numbers here; a cleared weight means zero.
+            self.commitData.emit(editor)
+        if (
+            event.type() == QEvent.Type.KeyPress
+            and isinstance(editor, QLineEdit)
+            and event.key() == Qt.Key.Key_Backspace
+            and editor.text() == ""
+        ):
+            self._finish(editor)
+            self.reverse_requested.emit()
+            return True
         return super().eventFilter(editor, event)
 
 
-class CodeDelegate(QStyledItemDelegate):
-    """Delegate that normalizes code edits and preserves Enter navigation."""
-
-    advance_requested = Signal()
+class CodeDelegate(_CellDelegate):
+    """Delegate that normalizes code edits."""
 
     @staticmethod
     def _normalize_code(value) -> str:
@@ -173,7 +218,6 @@ class CodeDelegate(QStyledItemDelegate):
 
     def createEditor(self, parent, option, index):
         editor = QLineEdit(parent)
-        editor.setProperty("modelIndex", index)
         editor.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         editor.installEventFilter(self)
         return editor
@@ -186,7 +230,6 @@ class CodeDelegate(QStyledItemDelegate):
         value = index.model().data(index, Qt.ItemDataRole.EditRole)
         text = str(value) if value is not None else ""
         editor.setText(text)
-        editor.setProperty("originalCode", self._normalize_code(text))
         editor.selectAll()
 
     def setModelData(self, editor, model, index):
@@ -197,24 +240,3 @@ class CodeDelegate(QStyledItemDelegate):
         model.setData(
             index, self._normalize_code(editor.text()), Qt.ItemDataRole.EditRole
         )
-
-    def eventFilter(self, editor, event):
-        if event.type() == QEvent.Type.KeyPress and isinstance(editor, QLineEdit):
-            index = editor.property("modelIndex")
-            if index and index.isValid():
-                key = event.key()
-                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
-                    original_code = str(editor.property("originalCode") or "")
-                    unchanged_code = (
-                        self._normalize_code(editor.text()) == original_code
-                    )
-                    self.commitData.emit(editor)
-                    self.closeEditor.emit(
-                        editor, QStyledItemDelegate.EndEditHint.NoHint
-                    )
-
-                    if unchanged_code:
-                        QTimer.singleShot(0, self.advance_requested.emit)
-                    return True
-
-        return super().eventFilter(editor, event)

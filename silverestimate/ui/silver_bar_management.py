@@ -426,7 +426,11 @@ class SilverBarWidget(QWidget):
     def open_list(self, list_id: int) -> None:
         if self._busy:
             return
-        self._list_print_controller.invalidate()
+        printed = self._list_print_controller.printed
+        if printed is not None and printed.list_id != list_id:
+            # The same list keeps its unfinished issue; apply_snapshot drops
+            # it if the list turns out to have changed since it was printed.
+            self._list_print_controller.invalidate()
         self.weight_search_edit.clear()
         self.snapshot = None
         self.list_bars_model.clear_rows()
@@ -463,9 +467,10 @@ class SilverBarWidget(QWidget):
             default_to_cancel=True,
         ):
             return
-        if not self.db_manager.reactivate_silver_bar_list(snapshot.list_id):
+        result = self.db_manager.reactivate_silver_bar_list(snapshot.list_id)
+        if result.failure:
             self.set_status(
-                "Could not reopen this list. Open History and try again.", error=True
+                f"Could not reopen this list. {result.failure.message}", error=True
             )
             return
         self.open_list(snapshot.list_id)
@@ -581,12 +586,18 @@ class SilverBarWidget(QWidget):
         if not self._busy:
             self._optimization_controller.generate_optimal_list(OptimalListDialog)
 
-    def open_history(self) -> None:
+    def find_in_history(self) -> None:
+        """Look for the typed weight among every bar, whatever its status."""
+        self.open_history(bar_weight=self.weight_search_edit.text().strip())
+
+    def open_history(self, *, bar_weight: str = "") -> None:
         if self._busy:
             return
         from .silver_bar_history import SilverBarHistoryDialog
 
-        history = SilverBarHistoryDialog(self.db_manager, self, from_list_screen=True)
+        history = SilverBarHistoryDialog(
+            self.db_manager, self, from_list_screen=True, bar_weight=bar_weight
+        )
         history.exec()
         chosen = history.selected_list_id
         history.deleteLater()

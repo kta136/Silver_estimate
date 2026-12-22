@@ -252,7 +252,16 @@ class EstimatesRepository:
         regular_items: Iterable[dict],
         return_items: Iterable[dict],
         totals: dict,
+        *,
+        original_voucher_no: str | None = None,
+        draft_token: str | None = None,
     ) -> EstimateSaveResult:
+        """Save one estimate, its lines and its silver bars together.
+
+        ``original_voucher_no`` is the number the estimate was opened under, or
+        None for a new one. A new estimate never replaces a saved one, and an
+        opened estimate given another number moves there with its bars.
+        """
         conn, cursor = self._conn, self._cursor
         if not conn or not cursor:
             self._set_last_error(
@@ -268,10 +277,7 @@ class EstimatesRepository:
             return_items_list = [dict(item) for item in return_items or []]
             conn.execute("BEGIN IMMEDIATE")
             transaction_started = True
-            cursor.execute(
-                "SELECT 1 FROM estimates WHERE voucher_no = ?", (voucher_no,)
-            )
-            estimate_exists = cursor.fetchone() is not None
+            self._claim_voucher(cursor, voucher_no, original_voucher_no)
 
             note = totals.get("note", "")
             last_balance_silver = totals.get("last_balance_silver", 0.0)
@@ -292,7 +298,7 @@ class EstimatesRepository:
                 cursor, voucher_no, regular_items_list, return_items_list
             )
 
-            if estimate_exists:
+            if original_voucher_no is not None:
                 cursor.execute(
                     """
                     UPDATE estimates
@@ -395,12 +401,26 @@ class EstimatesRepository:
             inventory = SilverBarSynchronizationRepository.apply(
                 cursor, voucher_no, inventory_plan
             )
-            cursor.execute(
-                "DELETE FROM estimate_draft WHERE voucher_no = ?", (voucher_no,)
-            )
+            if draft_token is not None:
+                cursor.execute(
+                    "DELETE FROM estimate_draft WHERE token = ?", (draft_token,)
+                )
             conn.commit()
             transaction_started = False
             self._set_last_error(None)
+            self._logger.info(
+                "Saved estimate %s (%s): %s lines; bars +%s ~%s -%s",
+                voucher_no,
+                "new"
+                if original_voucher_no is None
+                else "updated"
+                if original_voucher_no == voucher_no
+                else f"moved from {original_voucher_no}",
+                len(params),
+                inventory.added,
+                inventory.updated,
+                inventory.removed,
+            )
             return EstimateSaveResult(
                 True,
                 bars_added=inventory.added,
@@ -431,6 +451,38 @@ class EstimatesRepository:
         finally:
             if transaction_started:
                 conn.rollback()
+
+    def estimate_exists(self, voucher_no: str) -> bool:
+        """Say whether a saved estimate has this number; database errors raise."""
+        cursor = self._cursor
+        if cursor is None:
+            raise RuntimeError("The database is not open.")
+        cursor.execute("SELECT 1 FROM estimates WHERE voucher_no = ?", (voucher_no,))
+        return cursor.fetchone() is not None
+
+    def _claim_voucher(self, cursor, voucher_no: str, original: str | None) -> None:
+        """Check the number under the write lock, moving the estimate if it changed."""
+        if original is not None and not self.estimate_exists(original):
+            raise ValueError(f"Estimate {original} no longer exists.")
+        if voucher_no == original:
+            return
+        if self.estimate_exists(voucher_no):
+            raise ValueError(
+                f"Estimate {voucher_no} already exists. Nothing was replaced."
+            )
+        if original is None:
+            return
+        # The three updates agree again before commit, when the links are checked.
+        cursor.execute("PRAGMA defer_foreign_keys = ON")
+        for table, column in (
+            ("estimates", "voucher_no"),
+            ("estimate_items", "voucher_no"),
+            ("silver_bars", "estimate_voucher_no"),
+        ):
+            cursor.execute(
+                f"UPDATE {table} SET {column} = ? WHERE {column} = ?",  # noqa: S608
+                (voucher_no, original),
+            )
 
     @staticmethod
     def _snapshot_item(row) -> dict:
@@ -555,6 +607,7 @@ class EstimatesRepository:
         try:
             cursor.execute("DELETE FROM estimate_items")
             cursor.execute("DELETE FROM estimate_draft")
+            cursor.execute("DELETE FROM kept_drafts")
             cursor.execute("DELETE FROM estimates")
             conn.commit()
             return True
@@ -589,7 +642,7 @@ class EstimatesRepository:
             if cursor.fetchone():
                 self._set_last_error(
                     f"Estimate '{voucher_no}' cannot be deleted because its silver bars "
-                    "are assigned, issued, or have transfer history. "
+                    "are in a list or have been issued. "
                     "Keep this estimate to preserve the inventory records."
                 )
                 return False
@@ -611,18 +664,12 @@ class EstimatesRepository:
                 "DELETE FROM estimate_items WHERE voucher_no = ?", (voucher_no,)
             )
             deleted_items_count = cursor.rowcount
-            cursor.execute(
-                "DELETE FROM estimate_draft WHERE voucher_no = ?", (voucher_no,)
-            )
             cursor.execute("DELETE FROM estimates WHERE voucher_no = ?", (voucher_no,))
             deleted_estimate_count = cursor.rowcount
 
             if silver_repo is not None and affected_lists:
                 silver_repo.cleanup_empty_lists(affected_lists)
 
-            cursor.execute(
-                "DELETE FROM estimate_draft WHERE voucher_no = ?", (voucher_no,)
-            )
             conn.commit()
             transaction_started = False
             if deleted_estimate_count > 0:

@@ -139,6 +139,7 @@ class StartupController:
             )
             return StartupResult(status=StartupStatus.FAILED)
 
+        first_setup = not Path(DB_PATH).is_file()
         db_manager = self._initialize_database(
             auth_result.password or "",
             device_secret,
@@ -146,51 +147,63 @@ class StartupController:
         if db_manager is None:
             return StartupResult(status=StartupStatus.FAILED)
         if auth_result.pending_main_hash and auth_result.pending_backup_hash:
-            try:
-                credential_store.set_password_hash(
-                    "main", auth_result.pending_main_hash, logger=self._logger
-                )
-                credential_store.set_password_hash(
-                    "backup", auth_result.pending_backup_hash, logger=self._logger
-                )
-                for kind in (
-                    "pending_main",
-                    "pending_backup",
-                    "recovery_main",
-                    "recovery_backup",
-                ):
-                    credential_store.delete_password_hash(kind, logger=self._logger)
-            except CredentialStoreError as exc:
-                db_manager.close()
-                perform_data_wipe(
-                    db_path=DB_PATH,
-                    logger=self._logger,
-                    silent=True,
-                    parent=self._parent,
-                )
-                QMessageBox.critical(
-                    self._parent,
-                    "Setup Error",
-                    f"The database was created but credentials could not be committed: {exc}",
-                )
-                return StartupResult(status=StartupStatus.FAILED)
-            QMessageBox.information(
-                self._parent, "Setup Complete", "Passwords created successfully."
+            self._finish_pending_credentials(
+                auth_result.pending_main_hash,
+                auth_result.pending_backup_hash,
+                first_setup=first_setup,
             )
         elif auth_result.rollback_pending_credentials:
-            for kind in (
-                "pending_main",
-                "pending_backup",
-                "recovery_main",
-                "recovery_backup",
-            ):
-                try:
-                    credential_store.delete_password_hash(kind, logger=self._logger)
-                except CredentialStoreError:
-                    self._logger.warning(
-                        "Could not clear rolled-back pending credential %s", kind
-                    )
+            self._clear_transitional_credentials()
         return StartupResult(status=StartupStatus.OK, db=db_manager)
+
+    def _finish_pending_credentials(
+        self, main_hash: str, backup_hash: str, *, first_setup: bool
+    ) -> None:
+        """Make checked passwords current. A failure here never touches the data.
+
+        The database already opened with this password, and the pending entries
+        stay in place until both current ones are written, so the next sign-in
+        can finish the job. The recovery entry goes first: a current main
+        password therefore always has its own recovery password beside it.
+        """
+        try:
+            credential_store.set_password_hash(
+                "backup", backup_hash, logger=self._logger
+            )
+            credential_store.set_password_hash("main", main_hash, logger=self._logger)
+        except CredentialStoreError as exc:
+            self._logger.error(
+                "Pending passwords could not be made current: %s", exc, exc_info=True
+            )
+            QMessageBox.warning(
+                self._parent,
+                "Passwords Not Saved Yet",
+                "Your data is safe and you can keep working.\n\n"
+                "Windows could not save the passwords. Next time, sign in with "
+                "the password you just used and the app will try again.\n\n"
+                f"Details: {exc}",
+            )
+            return
+        self._clear_transitional_credentials()
+        if first_setup:
+            title, message = "Setup Complete", "Passwords created successfully."
+        else:
+            title = "Passwords Saved"
+            message = "Your new passwords are saved. Use them from now on."
+        QMessageBox.information(self._parent, title, message)
+
+    def _clear_transitional_credentials(self) -> None:
+        """Drop leftover entries; one that stays is harmless and retried later."""
+        for kind in (
+            "pending_main",
+            "pending_backup",
+            "recovery_main",
+            "recovery_backup",
+        ):
+            try:
+                credential_store.delete_password_hash(kind, logger=self._logger)
+            except CredentialStoreError:
+                self._logger.warning("Could not clear temporary credential %s", kind)
 
     def _protect_pending_credentials(
         self,

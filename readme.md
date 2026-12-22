@@ -83,7 +83,7 @@ See also: `DOCS/project-architecture.md`.
 
 ### Security
 - Encrypted database: machine-bound SQLCipher 4 format with a raw key derived from the password, the in-file salt, and a 256-bit device secret held in local-machine Windows Credential Manager
-- Machine-bound `.sedbbackup` full-database backup and restart-activated restore; `.seitems.json` catalog exports remain plaintext by request
+- Machine-bound `.sedbbackup` full-database backup and restore; `.seitems.json` catalog exports remain plaintext by request
 - Password hashing: Argon2 with hashes stored in Windows Credential Manager
 - Secure settings store: non-sensitive preferences via QSettings
 

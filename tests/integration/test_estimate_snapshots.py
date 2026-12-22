@@ -77,6 +77,7 @@ def test_catalog_removal_preserves_saved_and_reprinted_lines(snapshot_db, replac
         saved_payload(after),
         [],
         estimate_totals(note="Note changed"),
+        original_voucher_no="1",
     ).success
     assert db.get_estimate_by_voucher("1")["items"][0]["tunch"] == "91 + loss"
     assert not db.save_estimate_atomic(
@@ -97,6 +98,7 @@ def test_reused_code_keeps_old_tunch_and_new_lines_capture_current_tunch(snapsho
         saved_payload(old) + [regular_item(line_key="new")],
         [],
         estimate_totals(),
+        original_voucher_no="1",
     ).success
     rows = {row["line_key"]: row for row in db.get_estimate_by_voucher("1")["items"]}
     assert rows["original"]["tunch"] == "91 + loss"

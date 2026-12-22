@@ -13,7 +13,9 @@ from silverestimate.persistence.repository_results import (
 )
 from silverestimate.ui.print_manager import PrintManager
 from silverestimate.ui.print_preview_output import PrintOutputOutcome, PrintOutputStatus
+from silverestimate.ui.silver_bar_history import SilverBarHistoryDialog
 from silverestimate.ui.silver_bar_management import SilverBarWidget
+from silverestimate.ui.silver_bar_optimization import BarSelection
 from tests.silver_bar_workspace_support import bar_list_count, seed_workspace_db
 
 
@@ -231,3 +233,112 @@ def test_an_issued_list_is_a_centred_column_on_a_wide_screen(workspace, qtbot):
     assert dialog.available_card.isVisible()
     assert dialog.list_card.maximumWidth() > 1000
     assert dialog.list_card.width() < 1000
+
+
+def _print_without_issuing(dialog, db, qtbot, monkeypatch):
+    """Print the list while the database refuses to mark it issued."""
+    printed = []
+    monkeypatch.setattr(
+        PrintManager,
+        "quick_print",
+        lambda *a: printed.append(a) or PrintOutputOutcome(PrintOutputStatus.SUCCESS),
+    )
+    original = db.issue_printed_list
+    monkeypatch.setattr(
+        db,
+        "issue_printed_list",
+        lambda *a: RepositoryResult.failed(RepositoryFailureKind.STORAGE, "Busy"),
+    )
+    dialog.print_selected_list()
+    qtbot.waitUntil(lambda: dialog.retry_issue_button.isVisible())
+    monkeypatch.setattr(db, "issue_printed_list", original)
+    return printed
+
+
+def _look_at_history(dialog, qtbot, monkeypatch, meanwhile=lambda: None):
+    def look(history):
+        meanwhile()
+        history.close()
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(SilverBarHistoryDialog, "exec", look)
+    dialog.open_history()
+    qtbot.waitUntil(lambda: dialog.snapshot is not None)
+
+
+def test_an_unfinished_issue_survives_a_look_at_history(workspace, qtbot, monkeypatch):
+    dialog, db = workspace
+    list_id = dialog.current_list_id
+    printed = _print_without_issuing(dialog, db, qtbot, monkeypatch)
+
+    _look_at_history(dialog, qtbot, monkeypatch)
+
+    assert dialog.current_list_id == list_id
+    assert dialog.retry_issue_button.isVisible()
+    dialog.print_selected_list()
+    assert db.get_silver_bar_list_snapshot(list_id).issued
+    assert len(printed) == 1
+
+
+def test_an_unfinished_issue_is_dropped_if_the_list_changed(
+    workspace, qtbot, monkeypatch
+):
+    dialog, db = workspace
+    list_id = dialog.current_list_id
+    _print_without_issuing(dialog, db, qtbot, monkeypatch)
+
+    _look_at_history(
+        dialog, qtbot, monkeypatch, lambda: db.remove_list_bars(list_id, [1]).unwrap()
+    )
+
+    assert dialog._list_print_controller.printed is None
+    assert not dialog.retry_issue_button.isVisible()
+    assert not db.get_silver_bar_list_snapshot(list_id).issued
+
+
+def _optimal_target(low, high):
+    class AcceptedTarget:
+        def __init__(self, _parent):
+            self.min_target, self.max_target = low, high
+            self.list_name = "Optimized"
+            self.optimization_type = "min_bars"
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        def deleteLater(self):
+            pass
+
+    return AcceptedTarget
+
+
+def test_optimizer_tells_a_database_error_from_no_combination(workspace, monkeypatch):
+    dialog, db = workspace
+    generate = dialog._optimization_controller.generate_optimal_list
+
+    generate(_optimal_target(1, 2))
+    assert "No combination" in dialog.status_label.text()
+
+    db.conn.execute("ALTER TABLE silver_bars RENAME TO silver_bars_away")
+    try:
+        generate(_optimal_target(39.39, 39.41))
+        assert "No combination" not in dialog.status_label.text()
+        assert "Could not generate list" in dialog.status_label.text()
+    finally:
+        db.conn.execute("ALTER TABLE silver_bars_away RENAME TO silver_bars")
+
+
+def test_optimizer_does_not_say_nothing_fits_when_it_ran_out_of_time(
+    workspace, monkeypatch
+):
+    dialog, db = workspace
+    monkeypatch.setattr(
+        "silverestimate.ui.silver_bar_optimization_controller.find_optimal_combination",
+        lambda *_args: BarSelection([], complete=False),
+    )
+
+    dialog._optimization_controller.generate_optimal_list(_optimal_target(39, 40))
+
+    assert "No combination" not in dialog.status_label.text()
+    assert "too many combinations" in dialog.status_label.text()
+    assert bar_list_count(db) == 1

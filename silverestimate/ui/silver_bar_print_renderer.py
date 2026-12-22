@@ -16,10 +16,11 @@ from .modern_print_primitives import (
     TOTAL_BG,
     WHITE,
     ModernPrintStyle,
+    PrintLayoutError,
     draw_report_header,
     draw_table_row,
     draw_text,
-    minimize_bottom_page_margin,
+    open_bottom_margin,
     paint_report,
     report_header_height,
 )
@@ -56,16 +57,21 @@ class SilverBarPrintRenderer:
         print_font: QFont | None = None,
     ) -> SilverBarPrintLayout:
         layout = self.build_layout(document)
-        minimize_bottom_page_margin(printer)
-        paint_report(
-            printer,
-            print_font,
-            what="silver-bar",
-            paginate=lambda style, page_height: _paginate(layout, style, page_height),
-            paint_page=lambda painter, page, style, page_width: _paint_page(
-                painter, layout, page, style, page_width=page_width
-            ),
-        )
+        restore_margin = open_bottom_margin(printer)
+        try:
+            paint_report(
+                printer,
+                print_font,
+                what="silver-bar",
+                paginate=lambda style, page_height: _paginate(
+                    layout, style, page_height
+                ),
+                paint_page=lambda painter, page, style, page_width: _paint_page(
+                    painter, layout, page, style, page_width=page_width
+                ),
+            )
+        finally:
+            restore_margin()
         return layout
 
 
@@ -77,12 +83,14 @@ def _paginate(
     capacity = page_height - report_header_height(style, has_note=bool(layout.note))
     capacity -= style.section_header_height + style.column_header_height
     if capacity <= 0:
-        raise ValueError("The printable page height is too small for this report.")
+        raise PrintLayoutError(
+            "The printable page height is too small for this report."
+        )
 
     if not layout.rows:
         required = style.row_height + style.total_height
         if required > capacity:
-            raise ValueError("The printable page is too small for this report.")
+            raise PrintLayoutError("The printable page is too small for this report.")
         return (_PrintPage((), include_total=True, continued=False, empty=True),)
 
     pages: list[_PrintPage] = []
@@ -100,7 +108,7 @@ def _paginate(
             include_total = False
 
         if take <= 0:
-            raise ValueError("The printable page is too small for report rows.")
+            raise PrintLayoutError("The printable page is too small for report rows.")
 
         pages.append(
             _PrintPage(

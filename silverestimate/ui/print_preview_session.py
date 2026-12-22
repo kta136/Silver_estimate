@@ -9,9 +9,18 @@ from PySide6.QtCore import Qt
 from PySide6.QtPrintSupport import QPrinter, QPrintPreviewWidget
 from PySide6.QtWidgets import QDialog
 
+from .modern_print_primitives import (
+    PrintLayoutError,
+    open_bottom_margin,
+    paint_notice,
+)
 from .print_payload_builder import PrintDocument, PrintPreviewPayload
 from .print_preview_dialog import PrintPreviewDialog
-from .print_preview_output import PrintOutputOutcome, PrintOutputStatus
+from .print_preview_output import (
+    PrintOutputOutcome,
+    PrintOutputStatus,
+    layout_refusal_message,
+)
 
 
 class PrintPreviewSession:
@@ -28,6 +37,7 @@ class PrintPreviewSession:
         self.payload = payload
         self._render_document = render_document
         self.print_outcome = PrintOutputOutcome(PrintOutputStatus.CANCELLED)
+        self._restore_margin: Callable[[], None] | None = None
 
     @property
     def preview_widget(self) -> QPrintPreviewWidget:
@@ -36,9 +46,22 @@ class PrintPreviewSession:
     def bind_renderer(self) -> None:
         """Render the current immutable payload whenever Qt requests a repaint."""
         self.preview_widget.paintRequested.connect(self.render)
+        self.preview_widget.previewChanged.connect(self._page_shown)
 
     def render(self, printer: QPrinter) -> None:
-        self._render_document(printer, self.payload.document)
+        try:
+            self._render_document(printer, self.payload.document)
+        except PrintLayoutError as exc:
+            # Print and Export PDF refuse with the same words.
+            paint_notice(printer, layout_refusal_message(exc))
+        # The canvas reads the page layout next and greys out whatever is in the
+        # margins. A bar list uses the bottom one, so it stays open until then.
+        self._restore_margin = open_bottom_margin(printer)
+
+    def _page_shown(self) -> None:
+        if self._restore_margin is not None:
+            self._restore_margin()
+            self._restore_margin = None
 
     def refresh(self) -> None:
         self.preview_widget.updatePreview()

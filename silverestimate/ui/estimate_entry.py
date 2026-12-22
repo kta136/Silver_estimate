@@ -7,7 +7,7 @@ import logging
 from typing import TYPE_CHECKING, Mapping, Optional
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QWidget
 
 from silverestimate.domain.estimate_entry import LoadedEstimate
 from silverestimate.domain.estimate_models import TotalsResult
@@ -22,7 +22,6 @@ from .estimate_entry_logic.constants import (
 from .estimate_entry_table_controller import EstimateEntryTableController
 from .estimate_entry_totals_controller import EstimateEntryTotalsController
 from .estimate_entry_workflow_controller import EstimateEntryWorkflowController
-from .inline_status import InlineStatusController
 
 if TYPE_CHECKING:
     from PySide6.QtGui import QAction
@@ -51,9 +50,7 @@ class EstimateEntryWidget(QWidget):
     """Widget for silver estimate entry and management."""
 
     # Controller-managed controls and state; no dynamic attribute fallback.
-    _code_focus_timer: QTimer
     _content_splitter: QSplitter
-    _pending_focus_row: int
     bar_fine_label: QLabel
     bar_gross_label: QLabel
     bar_net_label: QLabel
@@ -90,7 +87,6 @@ class EstimateEntryWidget(QWidget):
     silver_bar_toggle_button: QPushButton
     silver_bars_button: QToolButton
     silver_rate_spin: QDoubleSpinBox
-    status_message_label: QLabel
     toolbar: VoucherToolbar
     total_fine_label: QLabel
     total_gross_label: QLabel
@@ -151,9 +147,6 @@ class EstimateEntryWidget(QWidget):
     def prompt_item_selection(self, code: str) -> Optional[Mapping[str, object]]:
         return self.workflow_controller.prompt_item_selection(code)
 
-    def focus_after_item_lookup(self, row_index: int) -> None:
-        self.workflow_controller.focus_after_item_lookup(row_index)
-
     def open_history_dialog(self) -> Optional[str]:
         return self.workflow_controller.open_history_dialog()
 
@@ -191,55 +184,37 @@ class EstimateEntryWidget(QWidget):
         self._loading_estimate = False
         self._load_estimate_connected = False
         self._estimate_loaded = False
+        self._active_voucher_no = ""
         self._last_saved_status = "-"
         self._unsaved_changes = False
         self._unsaved_block = 0
-        self._enforcing_code_nav = False
         self.processing_cell = False
-        self.current_row = -1
-        self.current_column = COL_CODE
         self.last_balance_silver = 0.0
         self.last_balance_amount = 0.0
 
         self._table_adapter: EstimateTableAdapter | None = None
-        self._last_manual_row_nav_ts = 0.0
-        self._edit_request_token = 0
-        self._manual_row_nav_edit_delay_ms = 35
         self._initial_focus_scheduled = False
 
         self.return_mode = False
         self.silver_bar_mode = False
 
-        self._programmatic_resizing = False
-        self._column_autofit_mode = (
-            self.layout_controller._read_column_autofit_mode_setting()
-        )
-        self._auto_fit_columns_by_content = self._column_autofit_mode == "continuous"
-        self._pending_autofit_columns: set[int] = set()
-        self._column_autofit_timer = QTimer(self)
-        self._column_autofit_timer.setSingleShot(True)
-        self._column_autofit_timer.setInterval(70)
-        self._column_autofit_timer.timeout.connect(
-            self.layout_controller._apply_pending_column_autofit
-        )
+        self._column_fit_timer = QTimer(self)
+        self._column_fit_timer.setSingleShot(True)
+        self._column_fit_timer.setInterval(0)
+        self._column_fit_timer.timeout.connect(self.layout_controller.fit_columns)
 
         self.layout_controller._setup_ui()
         self.layout_controller._load_totals_section_order_setting()
         self.layout_controller._setup_table_delegates()
 
-        self._column_save_timer = QTimer(self)
-        self._column_save_timer.setSingleShot(True)
-        self._column_save_timer.setInterval(350)
-        self._column_save_timer.timeout.connect(
-            self.layout_controller._save_column_widths_setting
+        self._panel_save_timer = QTimer(self)
+        self._panel_save_timer.setSingleShot(True)
+        self._panel_save_timer.setInterval(350)
+        self._panel_save_timer.timeout.connect(
+            self.layout_controller._save_panel_width_setting
         )
-        self.layout_controller._load_column_widths_setting()
-
-        self._status_helper = InlineStatusController(
-            parent=self,
-            label_getter=lambda: getattr(self.toolbar, "status_message_label", None),
-            logger=self.logger,
-        )
+        self.layout_controller._load_panel_width_setting()
+        self.layout_controller._apply_column_layout()
 
         self.table_controller.clear_all_rows()
         self.table_controller.add_empty_row()
@@ -286,10 +261,10 @@ class EstimateEntryWidget(QWidget):
         QTimer.singleShot(0, self.force_focus_to_first_cell)
 
     def show_status(self, message, timeout=3000, level="info"):
-        self._status_helper.show(message, timeout=timeout, level=level)
-
-    def show_inline_status(self, message, timeout=3000, level="info"):
-        self._status_helper.show(message, timeout=timeout, level=level)
+        """Log routine progress; show a problem as a brief toast."""
+        self.logger.debug("Status: %s", message)
+        if level != "info":
+            self._show_toast(message, timeout, level)
 
     def refresh_status_line(self) -> None:
         self._layout_controller.refresh_status_line()
@@ -303,10 +278,18 @@ class EstimateEntryWidget(QWidget):
         Routine progress stays in ``_status``; this is for results that
         would otherwise need a message box, such as a save or a deletion.
         """
-        self._status(message, timeout)
+        self.logger.debug("Status: %s", message)
+        self._show_toast(message, timeout, level)
+
+    def _show_toast(self, message, timeout, level) -> None:
         show_toast = getattr(self.main_window, "show_toast", None)
         if callable(show_toast):
             show_toast(message, timeout=timeout, level=level)
+
+    @property
+    def open_voucher_no(self) -> str | None:
+        """The saved estimate being edited, whatever the number box says now."""
+        return self._active_voucher_no if self._estimate_loaded else None
 
     def has_unsaved_changes(self) -> bool:
         return bool(self._unsaved_changes)
@@ -378,7 +361,6 @@ class EstimateEntryWidget(QWidget):
 
     def populate_row(self, row_index: int, item_data: Mapping[str, object]) -> None:
         self.table_controller._get_table_adapter().populate_row(row_index, item_data)
-        self.layout_controller._schedule_columns_autofit()
 
     def resizeEvent(self, event):
         self.layout_controller._auto_stretch_item_name()
@@ -395,7 +377,7 @@ class EstimateEntryWidget(QWidget):
             event.ignore()
             return
         self.stop_background_work()
-        self.layout_controller._save_column_widths_setting()
+        self.layout_controller._save_panel_width_setting()
         super().closeEvent(event)
 
     def stop_background_work(self) -> None:
@@ -418,29 +400,7 @@ class EstimateEntryWidget(QWidget):
                 event.accept()
                 return
 
-        focus_widget = QApplication.focusWidget()
-        table_has_focus = focus_widget is self.item_table or (
-            focus_widget is not None and self.item_table.isAncestorOf(focus_widget)
-        )
-
-        if table_has_focus and key in [
-            Qt.Key.Key_Return,
-            Qt.Key.Key_Enter,
-            Qt.Key.Key_Tab,
-        ]:
-            self.table_controller.move_to_next_cell()
-            event.accept()
-        elif table_has_focus and key == Qt.Key.Key_Backtab:
-            self.table_controller.move_to_previous_cell()
-            event.accept()
-        elif table_has_focus and key in [Qt.Key.Key_Up, Qt.Key.Key_Down]:
-            self.table_controller._mark_manual_row_navigation()
-            super().keyPressEvent(event)
-        elif table_has_focus and key == Qt.Key.Key_Escape:
-            self.confirm_exit()
-            event.accept()
-        else:
-            super().keyPressEvent(event)
+        super().keyPressEvent(event)
 
     def force_focus_to_first_cell(self):
         if (
@@ -454,8 +414,7 @@ class EstimateEntryWidget(QWidget):
         ):
             return
         self.item_table.setFocus(Qt.FocusReason.OtherFocusReason)
-        self.item_table.setCurrentCell(0, COL_CODE)
-        QTimer.singleShot(0, lambda: self.table_controller._safe_edit_item(0, COL_CODE))
+        self.table_controller.open_cell(0, COL_CODE)
 
     def reconnect_load_estimate(self):
         if self._load_estimate_connected:

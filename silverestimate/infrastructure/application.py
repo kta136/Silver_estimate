@@ -25,6 +25,7 @@ from silverestimate.infrastructure.logger import (
     setup_logging,
 )
 from silverestimate.infrastructure.paths import get_asset_path, get_fallback_log_dir
+from silverestimate.infrastructure.unhandled_errors import UnhandledErrorReporter
 from silverestimate.infrastructure.windows_integration import set_app_user_model_id
 from silverestimate.ui.application_theme import apply_light_application_theme
 
@@ -53,9 +54,13 @@ class ApplicationContext:
     dialog_parent: Optional[QWidget] = None
     instance_lock: Optional[QLockFile] = None
     startup_preload_thread: Optional[threading.Thread] = None
+    error_reporter: Optional[UnhandledErrorReporter] = None
 
     def shutdown(self) -> None:
         """Release resources created during startup."""
+        if self.error_reporter is not None:
+            self.error_reporter.uninstall()
+            self.error_reporter = None
         main_window_db = getattr(self.main_window, "db", None)
         if self.main_window and main_window_db:
             try:
@@ -133,6 +138,10 @@ class ApplicationBuilder:
         """Internal orchestration for startup."""
         self._configure_logging(context)
         self._configure_qt(context)
+        context.error_reporter = UnhandledErrorReporter(
+            context.logger or logging.getLogger(__name__)
+        )
+        context.error_reporter.install()
         if not self._acquire_instance_lock(context):
             return 0
         self._schedule_startup_preload(context)

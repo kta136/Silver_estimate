@@ -8,6 +8,7 @@ import pytest
 from silverestimate.domain.numeric_policy import fixed_decimal
 from silverestimate.domain.silver_bar_workspace import normalize_weight_prefix
 from silverestimate.persistence.repository_results import RepositoryFailureKind
+from silverestimate.persistence.schema import run_schema_setup
 from silverestimate.persistence.silver_bar_command_repository import (
     SilverBarCommandRepository,
 )
@@ -153,7 +154,7 @@ def test_above_100_purity_survives_reopen_print_issue_and_reactivation(db):
     assert document.bars[0].purity == 125.5
     assert document.bars[0].fine_weight == 12.55
     issued = db.issue_printed_list(snapshot.list_id, snapshot.signature).unwrap()
-    assert db.reactivate_silver_bar_list(issued.list_id)
+    assert db.reactivate_silver_bar_list(issued.list_id).succeeded
     reopened = db.get_silver_bar_list_snapshot(issued.list_id)
     assert not reopened.issued
     assert fixed_decimal(reopened.fine_weight, 2) == "12.55"
@@ -191,6 +192,50 @@ def test_delete_and_clear_release_every_bar_and_preserve_history(db):
     assert db.conn.execute("SELECT count(*) FROM bar_transfers").fetchone()[0] == 10
 
 
+def _number(result):
+    identifier = result.unwrap().details["list_identifier"]
+    day, _, number = identifier.rpartition("-")
+    return day, int(number)
+
+
+def test_the_number_of_a_deleted_list_is_never_used_again(db):
+    day, first = _number(db.add_bars_to_list([1]))
+    latest = db.add_bars_to_list([2])
+    assert _number(latest) == (day, first + 1)
+    assert db.delete_active_list(latest.unwrap().list_id).succeeded
+
+    # The deleted list may have been printed under its number, which stays given
+    # out even when the bars go with it.
+    db.conn.execute("DELETE FROM silver_bars WHERE bar_id = 2")
+    db.conn.commit()
+    assert _number(db.add_bars_to_list([3])) == (day, first + 2)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_lists_made_without_remembering_the_number_count_too(db, missing):
+    day, _ = _number(db.add_bars_to_list([1]))
+    db.conn.execute("UPDATE silver_bar_lists SET list_identifier = ?", (f"{day}-007",))
+    if missing:
+        db.conn.execute("DROP TABLE bar_list_numbers")
+    db.conn.commit()
+    run_schema_setup(db)
+
+    db.conn.execute("DELETE FROM silver_bar_lists")
+    db.conn.commit()
+    assert _number(db.add_bars_to_list([2])) == (day, 8)
+
+
+def test_a_refused_list_change_is_logged_with_its_reason(db, caplog):
+    snapshot = db.add_bars_to_list([1]).unwrap()
+    db.issue_printed_list(snapshot.list_id, snapshot.signature).unwrap()
+
+    with caplog.at_level("WARNING"):
+        result = db.add_bars_to_list([2], snapshot.list_id)
+
+    assert result.failure.kind == RepositoryFailureKind.CONFLICT
+    assert result.failure.message in caplog.text
+
+
 def test_competing_first_adds_create_exactly_one_list(tmp_path):
     """Competing writers must never reserve the same bar in two saved lists."""
     path = tmp_path / "race.db"
@@ -200,6 +245,7 @@ def test_competing_first_adds_create_exactly_one_list(tmp_path):
             CREATE TABLE silver_bar_lists(list_id INTEGER PRIMARY KEY, list_identifier TEXT UNIQUE, creation_date TEXT, list_note TEXT, issued_date TEXT);
             CREATE TABLE silver_bars(bar_id INTEGER PRIMARY KEY, estimate_voucher_no TEXT, weight REAL, purity REAL, fine_weight REAL, status TEXT, list_id INTEGER);
             CREATE TABLE bar_transfers(transfer_no TEXT, date TEXT, silver_bar_id INTEGER, list_id INTEGER, from_status TEXT, to_status TEXT, notes TEXT);
+            CREATE TABLE bar_list_numbers(day TEXT PRIMARY KEY, last_number INTEGER NOT NULL);
             INSERT INTO estimates VALUES ('1', '');
             INSERT INTO silver_bars VALUES (1, '1', 10, 125.5, 12.55, 'In Stock', NULL);
         """)

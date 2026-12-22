@@ -670,7 +670,8 @@ class SalesReportWidget(QWidget):
         else:
             self._show_empty(
                 "No sales or returns",
-                f"No saved estimates between {dates}. Try a wider date range.",
+                f"Nothing was sold or returned between {dates}. Silver bars are "
+                "not counted in this report. Try a wider date range.",
                 actions=True,
             )
 

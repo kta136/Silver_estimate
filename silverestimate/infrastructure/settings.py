@@ -33,8 +33,6 @@ class SettingsKey(StrEnum):
     UI_BREAKDOWN_FONT_SIZE = "ui/breakdown_font_size"
     UI_FINAL_CALC_FONT_SIZE = "ui/final_calc_font_size"
     UI_ESTIMATE_TOTALS_SECTION_ORDER = "ui/estimate_totals_section_order"
-    UI_ESTIMATE_TABLE_AUTOFIT_MODE = "ui/estimate_table_autofit_mode"
-    UI_ESTIMATE_TABLE_COLUMN_WIDTHS = "ui/estimate_table_column_widths"
     UI_ESTIMATE_PANEL_WIDTH = "ui/estimate_panel_width"
 
     PRINT_MARGINS = "print/margins"
@@ -49,7 +47,6 @@ class SettingsKey(StrEnum):
     PRINT_LAST_EXPORT_DIR = "print/last_export_dir"
 
     RATES_LIVE_ENABLED = "rates/live_enabled"
-    RATES_AUTO_REFRESH_ENABLED = "rates/auto_refresh_enabled"
     RATES_VERIFIED_SNAPSHOT = "rates/dda_last_verified_snapshot"
 
     LOGGING_LEVEL = "logging/level"
@@ -101,12 +98,6 @@ class SettingsReader(Protocol):
     ) -> float: ...
 
     def get_text(self, key: SettingsKey, default: str = "") -> str: ...
-
-    def get_list(
-        self,
-        key: SettingsKey,
-        default: tuple[object, ...] = (),
-    ) -> list[object]: ...
 
     def contains(self, key: SettingsKey) -> bool: ...
 
@@ -197,16 +188,6 @@ class ApplicationSettings:
         if value is None:
             return default
         return str(value)
-
-    def get_list(
-        self,
-        key: SettingsKey,
-        default: tuple[object, ...] = (),
-    ) -> list[object]:
-        value = self.read(key, list(default))
-        if isinstance(value, (list, tuple)):
-            return list(value)
-        return list(default)
 
     def contains(self, key: SettingsKey) -> bool:
         contains = getattr(self._backend, "contains", None)

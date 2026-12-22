@@ -6,6 +6,7 @@ import pytest
 
 from silverestimate.domain.voucher_deletion import VoucherDeletionRange
 from silverestimate.persistence import schema
+from silverestimate.persistence.draft_repository import saved_estimate_mark
 from silverestimate.persistence.estimates_repository import EstimatesRepository
 from tests.integration.test_repositories import FakeDB
 
@@ -145,9 +146,14 @@ def test_mixed_range_skips_entire_protected_voucher(database, protection):
             "UPDATE silver_bars SET list_id=1 WHERE bar_id=?", (protected,)
         )
     elif protection == "history":
-        database.conn.execute(
-            "INSERT INTO bar_transfers(silver_bar_id,from_status,to_status) VALUES(?, 'Assigned', 'In Stock')",
-            (protected,),
+        database.conn.executemany(
+            "INSERT INTO bar_transfers(silver_bar_id,from_status,to_status) VALUES(?,?,?)",
+            [
+                (protected, "In Stock", "Assigned"),
+                (protected, "Assigned", "Issued"),
+                (protected, "Issued", "Assigned"),
+                (protected, "Assigned", "In Stock"),
+            ],
         )
     database.conn.commit()
     before = snapshot(database)
@@ -165,6 +171,20 @@ def test_mixed_range_skips_entire_protected_voucher(database, protection):
         "SELECT purity,fine,tunch FROM estimate_items WHERE voucher_no='2'"
     ).fetchone()[:] == (125.5, 12.55, "Keep text")
     assert not database.conn.in_transaction
+
+
+def test_a_bar_only_ever_added_to_a_list_and_removed_does_not_protect(database):
+    voucher(database, "1")
+    free = bar(database, "1")
+    database.conn.executemany(
+        "INSERT INTO bar_transfers(silver_bar_id,from_status,to_status) VALUES(?,?,?)",
+        [(free, "In Stock", "Assigned"), (free, "Assigned", "In Stock")],
+    )
+    database.conn.commit()
+    selected = preview(database, "1", "1")
+    assert not selected.skipped
+    assert EstimatesRepository(database).delete_voucher_range(selected).succeeded
+    assert not database.conn.execute("SELECT 1 FROM silver_bars").fetchone()
 
 
 @pytest.mark.parametrize(
@@ -214,6 +234,38 @@ def test_only_matching_recovery_draft_is_deleted(
     assert (
         database.conn.execute("SELECT * FROM estimate_draft").fetchone() is None
     ) is deleted
+
+
+def test_copies_set_aside_go_only_with_the_voucher_they_were_changing(database):
+    voucher(database, "1")
+    mark = saved_estimate_mark(database.conn, "1")
+    assert mark
+    for token, number, copied_from in (
+        ("changing-1", "1", mark),
+        ("changing-3", "3", mark),
+        # Typed as a new entry before voucher 1 was saved under the same number.
+        ("new-entry", "1", None),
+        # Made from another estimate that had this number before.
+        ("old-owner", "1", "another mark"),
+    ):
+        database.conn.execute(
+            "INSERT INTO kept_drafts VALUES(?, ?, ?, 'today')",
+            (
+                token,
+                number,
+                json.dumps({"active_voucher_no": number, "saved_mark": copied_from}),
+            ),
+        )
+    database.conn.commit()
+
+    assert EstimatesRepository(database).delete_voucher_range(preview(database))
+
+    kept = database.conn.execute("SELECT token FROM kept_drafts ORDER BY token")
+    assert [row[0] for row in kept.fetchall()] == [
+        "changing-3",
+        "new-entry",
+        "old-owner",
+    ]
 
 
 @pytest.mark.parametrize("failure", ["delete", "commit"])

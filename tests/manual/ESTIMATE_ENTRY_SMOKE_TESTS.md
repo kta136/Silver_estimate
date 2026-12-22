@@ -81,7 +81,8 @@ Create one WT item and one PC item with purity 91.6 and wage rate 250.
 - Assign a bar to a list, issue it, then reactivate the list and return the bar to
   stock. At each stage, changing its weight/purity, removing its line, converting
   its line to a return/regular item, or deleting its estimate must be blocked.
-  The message should identify the bar or lifecycle restriction. Notes and regular
+  The message should identify the bar and say it is in a list or was issued. A bar
+  only added to a list and removed again must stay editable. Notes and regular
   item edits remain allowed when the protected bar line stays unchanged.
 - With a disposable legacy estimate whose bars have no line links, first save the
   original bar weights/purities. A unique match should retain the existing bar ID

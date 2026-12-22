@@ -439,7 +439,8 @@ def test_restore_item_catalog_returns_when_confirmation_cancelled(monkeypatch):
     assert import_calls == []
 
 
-def test_restore_item_catalog_success_refreshes_visible_item_master(monkeypatch):
+@pytest.mark.parametrize("visible", [True, False])
+def test_restore_item_catalog_success_refreshes_item_master(monkeypatch, visible):
     _install_stubs(monkeypatch)
     _FileDialogStub.next_open_result = ("backup.seitems.json", "Silver Estimate")
     _MessageBoxInstanceStub.return_value = _MessageBoxStub.Yes
@@ -461,8 +462,9 @@ def test_restore_item_catalog_success_refreshes_visible_item_master(monkeypatch)
     )
 
     class _ItemMaster:
+        # A screen left open behind another one must not show the old items.
         def isVisible(self):
-            return True
+            return visible
 
         def load_items(self):
             load_calls.append("load")

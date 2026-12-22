@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, cast
+from typing import TYPE_CHECKING, cast
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QKeySequence
@@ -207,7 +207,6 @@ class EstimateEntryLayoutController:
         self._bind_totals_panel_labels()
 
         self.host.unsaved_badge = self.host.toolbar.unsaved_badge
-        self.host.status_message_label = self.host.toolbar.status_message_label
         self._update_status_line()
 
         try:
@@ -434,15 +433,13 @@ class EstimateEntryLayoutController:
     def _setup_table_delegates(self):
         code_delegate = CodeDelegate(parent=self.host.item_table)
         numeric_delegate = NumericDelegate(parent=self.host.item_table)
-        code_delegate.advance_requested.connect(
-            self.host.table_controller.move_to_next_cell
-        )
-        numeric_delegate.reverse_requested.connect(
-            self.host.table_controller.move_to_previous_cell
-        )
-        numeric_delegate.manual_row_navigation_requested.connect(
-            self.host.table_controller._mark_manual_row_navigation
-        )
+        for source in (code_delegate, numeric_delegate, self.host.item_table):
+            source.advance_requested.connect(
+                self.host.table_controller.move_to_next_cell
+            )
+            source.reverse_requested.connect(
+                self.host.table_controller.move_to_previous_cell
+            )
 
         for column in columns_for_editor_type(EDITOR_CODE, editable_only=True):
             self.host.item_table.setItemDelegateForColumn(column, code_delegate)
@@ -453,9 +450,6 @@ class EstimateEntryLayoutController:
             self.host.item_table.setColumnWidth(
                 column, self._bounded_column_width(column, width)
             )
-
-        header = self.host.item_table.horizontalHeader()
-        header.sectionResized.connect(self._on_item_table_section_resized)
 
     def _choose_entry_mode(self, index: int) -> None:
         actions = self.host.secondary_actions
@@ -523,9 +517,6 @@ class EstimateEntryLayoutController:
 
         self.host.item_table.cell_edited.connect(
             self.host.table_controller._on_table_cell_edited
-        )
-        self.host.item_table.column_layout_reset_requested.connect(
-            self._reset_columns_layout
         )
         self.host.item_table.row_deleted.connect(
             self.host.table_controller._on_table_row_delete_requested
@@ -604,17 +595,12 @@ class EstimateEntryLayoutController:
         """
         table = self.host.item_table
         limits = self._column_width_limits()
-        autofit = self.host._auto_fit_columns_by_content
         # Row numbers, frame and scrollbar: whatever the viewport is not.
-        width = table.width() - table.viewport().width()
-        if not autofit:
-            width += STRETCH_MARGIN
+        width = table.width() - table.viewport().width() + STRETCH_MARGIN
         for column in range(table.columnCount()):
             if table.isColumnHidden(column):
                 continue
-            if not autofit and (
-                is_stretch_column(column) or is_shrinkable_column(column)
-            ):
+            if is_stretch_column(column) or is_shrinkable_column(column):
                 width += limits[column][0]
             else:
                 width += table.columnWidth(column)
@@ -671,7 +657,7 @@ class EstimateEntryLayoutController:
             splitter.setSizes([total - widest, widest])
         if right != self._panel_preferred_width:
             self._panel_preferred_width = right
-            self.host._column_save_timer.start()
+            self.host._panel_save_timer.start()
 
     def connect_signals(self, skip_load_estimate: bool = False):
         if not skip_load_estimate:
@@ -689,9 +675,6 @@ class EstimateEntryLayoutController:
         self.host.item_table.cellClicked.connect(
             self.host.table_controller.cell_clicked
         )
-        self.host.item_table.itemSelectionChanged.connect(
-            self.host.table_controller.selection_changed
-        )
         self.host.item_table.currentCellChanged.connect(
             self.host.table_controller.current_cell_changed
         )
@@ -706,25 +689,6 @@ class EstimateEntryLayoutController:
     def _settings(self) -> ApplicationSettings:
         return get_app_settings()
 
-    def _read_column_autofit_mode_setting(self) -> str:
-        try:
-            raw = self._settings().get_text(
-                SettingsKey.UI_ESTIMATE_TABLE_AUTOFIT_MODE,
-                "explicit",
-            )
-        except AttributeError, RuntimeError, TypeError, ValueError:
-            raw = "explicit"
-        mode = str(raw or "").strip().lower()
-        if mode not in {"explicit", "continuous"}:
-            mode = "explicit"
-        return mode
-
-    def _is_continuous_column_autofit_enabled(self) -> bool:
-        return bool(
-            self.host._auto_fit_columns_by_content
-            and self.host._column_autofit_mode == "continuous"
-        )
-
     def _column_width_limits(self) -> dict[int, tuple[int, int]]:
         return column_width_limits()
 
@@ -735,20 +699,15 @@ class EstimateEntryLayoutController:
         min_width, max_width = self._column_width_limits().get(column, (60, 700))
         return max(min_width, min(max_width, int(width)))
 
-    def _apply_non_autofit_column_layout(
-        self, saved_widths: dict[int, int] | None = None
-    ) -> None:
+    def _apply_column_layout(self, current: dict[int, int] | None = None) -> None:
+        """Share the table's width out: fixed columns, then Type, then the name."""
         table = getattr(self.host, "item_table", None)
         if table is None or not isValid(table):
             return
 
         widths = dict(self._default_column_widths())
-        if isinstance(saved_widths, dict):
-            for col, width in saved_widths.items():
-                if is_stretch_column(col):
-                    continue
-                if isinstance(col, int) and isinstance(width, int):
-                    widths[col] = self._bounded_column_width(col, width)
+        for col, width in (current or {}).items():
+            widths[col] = self._bounded_column_width(col, width)
 
         stretch_column = next(
             col for col in range(table.columnCount()) if is_stretch_column(col)
@@ -773,25 +732,15 @@ class EstimateEntryLayoutController:
         remaining = (
             viewport - fixed - sum(widths[col] for col in shrinkable) - STRETCH_MARGIN
         )
-        self.host._programmatic_resizing = True
-        try:
-            for col in range(table.columnCount()):
-                stretch = is_stretch_column(col) and remaining >= minimum
-                table.set_column_stretch(col, stretch=stretch)
-                if col == stretch_column and not stretch:
-                    table.setColumnWidth(col, minimum)
-                elif not stretch and col in widths:
-                    table.setColumnWidth(
-                        col, self._bounded_column_width(col, widths[col])
-                    )
-        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            self.host.logger.debug("Failed to apply non-autofit column layout: %s", exc)
-        finally:
-            self.host._programmatic_resizing = False
+        for col in range(table.columnCount()):
+            stretch = is_stretch_column(col) and remaining >= minimum
+            table.set_column_stretch(col, stretch=stretch)
+            if col == stretch_column and not stretch:
+                table.setColumnWidth(col, minimum)
+            elif not stretch and col in widths:
+                table.setColumnWidth(col, self._bounded_column_width(col, widths[col]))
 
     def _ensure_column_can_fit_content(self, column: int) -> None:
-        if self._is_continuous_column_autofit_enabled():
-            return
         if is_stretch_column(column):
             return
 
@@ -818,9 +767,7 @@ class EstimateEntryLayoutController:
         hint_width = table.sizeHintForColumn(column) + 2
         target_width = max(min_width, min(max_width, max(header_width, hint_width)))
         current_width = table.columnWidth(column)
-        shrinkable = is_shrinkable_column(column) and not (
-            self.host._auto_fit_columns_by_content
-        )
+        shrinkable = is_shrinkable_column(column)
         if shrinkable:
             current_width = self._preferred_widths.get(column, current_width)
         if target_width <= current_width:
@@ -830,15 +777,7 @@ class EstimateEntryLayoutController:
             self._auto_stretch_item_name()
             return
 
-        self.host._programmatic_resizing = True
-        try:
-            table.setColumnWidth(column, int(target_width))
-        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            self.host.logger.debug(
-                "Failed to expand column %s for content: %s", column, exc
-            )
-        finally:
-            self.host._programmatic_resizing = False
+        table.setColumnWidth(column, int(target_width))
 
     def grow_columns_to_content(self) -> None:
         """Widen any column whose text no longer fits; never shrink one.
@@ -852,100 +791,26 @@ class EstimateEntryLayoutController:
         for column in range(table.columnCount()):
             self._ensure_column_can_fit_content(column)
 
-    def _schedule_columns_autofit(
-        self,
-        columns: Optional[list[int]] = None,
-        *,
-        delay_ms: int = 70,
-        force: bool = False,
-    ) -> None:
-        if not force and not self._is_continuous_column_autofit_enabled():
-            return
+    def fit_columns(self) -> None:
+        """Size every column to its content, shrinking as well as growing."""
         table = getattr(self.host, "item_table", None)
         if table is None or not isValid(table):
             return
-
-        if columns is None:
-            self.host._pending_autofit_columns.update(range(table.columnCount()))
-        else:
-            for col in columns:
-                if isinstance(col, int) and 0 <= col < table.columnCount():
-                    self.host._pending_autofit_columns.add(col)
-
-        if not self.host._pending_autofit_columns:
-            return
-
-        try:
-            self.host._column_autofit_timer.setInterval(max(0, int(delay_ms)))
-            self.host._column_autofit_timer.start()
-        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            self.host.logger.debug("Failed to schedule column auto-fit: %s", exc)
-
-    def _apply_pending_column_autofit(self) -> None:
-        if not self.host.table_controller._is_table_valid():
-            return
-
-        table = self.host.item_table
-        columns = sorted(self.host._pending_autofit_columns)
-        self.host._pending_autofit_columns.clear()
-        if not columns:
-            if not self._is_continuous_column_autofit_enabled():
-                return
-            columns = list(range(table.columnCount()))
-
         model = table.model()
         if model is None or not isValid(model):
             return
-
         metrics = table.fontMetrics()
-        limits = self._column_width_limits()
-
-        self.host._programmatic_resizing = True
-        try:
-            for col in columns:
-                if col < 0 or col >= table.columnCount():
-                    continue
-
-                header_text = (
-                    model.headerData(
-                        col, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole
-                    )
-                    or ""
-                )
-                header_width = metrics.horizontalAdvance(str(header_text)) + 12
-                hint_width = table.sizeHintForColumn(col) + 2
-                target_width = max(header_width, hint_width)
-
-                min_width, max_width = limits.get(col, (60, 700))
-                target_width = max(min_width, min(max_width, int(target_width)))
-
-                current_width = table.columnWidth(col)
-                if abs(current_width - target_width) >= 2:
-                    table.setColumnWidth(col, target_width)
-        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            self.host.logger.debug("Failed to auto-fit columns by content: %s", exc)
-        finally:
-            self.host._programmatic_resizing = False
-
-    def _save_column_widths_setting(self):
-        self._save_panel_width_setting()
-        if self.host._auto_fit_columns_by_content:
-            return
-        try:
-            widths = [
-                str(
-                    self._preferred_widths.get(i, self.host.item_table.columnWidth(i))
-                    if not is_stretch_column(i)
-                    else -1
-                )
-                for i in range(self.host.item_table.columnCount())
-            ]
-            self._settings().set(
-                SettingsKey.UI_ESTIMATE_TABLE_COLUMN_WIDTHS,
-                ",".join(widths),
+        for column, (minimum, maximum) in self._column_width_limits().items():
+            heading = model.headerData(
+                column, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole
             )
-        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            self.host.logger.debug("Failed to save column widths setting: %s", exc)
+            wanted = max(
+                metrics.horizontalAdvance(str(heading or "")) + 12,
+                table.sizeHintForColumn(column) + 2,
+            )
+            width = max(minimum, min(maximum, wanted))
+            if abs(table.columnWidth(column) - width) >= 2:
+                table.setColumnWidth(column, width)
 
     def _save_panel_width_setting(self) -> None:
         try:
@@ -969,59 +834,7 @@ class EstimateEntryLayoutController:
         total = sum(splitter.sizes())
         splitter.setSizes([total - width, width])
 
-    def _load_column_widths_setting(self):
-        self._load_panel_width_setting()
-        if self._is_continuous_column_autofit_enabled():
-            self.host._programmatic_resizing = True
-            try:
-                for col in range(self.host.item_table.columnCount()):
-                    self.host.item_table.set_column_stretch(col, stretch=False)
-            finally:
-                self.host._programmatic_resizing = False
-            self._schedule_columns_autofit(delay_ms=0, force=True)
-            return
-
-        saved_widths: dict[int, int] = {}
-        val = self._settings().get_text(SettingsKey.UI_ESTIMATE_TABLE_COLUMN_WIDTHS)
-        if val:
-            try:
-                widths = [int(w) for w in val.split(",")]
-                saved_widths = {
-                    i: w
-                    for i, w in enumerate(widths)
-                    if (
-                        i < self.host.item_table.columnCount()
-                        and not is_stretch_column(i)
-                        and w > 0
-                    )
-                }
-            except (TypeError, ValueError) as exc:
-                self.host.logger.debug(
-                    "Failed to restore column widths setting: %s", exc
-                )
-        self._apply_non_autofit_column_layout(saved_widths)
-
-    def _on_item_table_section_resized(self, idx, old, new):
-        del old
-        if self.host._programmatic_resizing or is_stretch_column(idx):
-            return
-
-        bounded_width = self._bounded_column_width(idx, new)
-        if bounded_width != new:
-            self.host._programmatic_resizing = True
-            try:
-                self.host.item_table.setColumnWidth(idx, bounded_width)
-            finally:
-                self.host._programmatic_resizing = False
-            return
-
-        if is_shrinkable_column(idx):
-            self._preferred_widths[idx] = bounded_width
-        self.host._column_save_timer.start()
-
     def _auto_stretch_item_name(self):
-        if self.host._auto_fit_columns_by_content:
-            return
         table = getattr(self.host, "item_table", None)
         if table is None or not isValid(table):
             return
@@ -1031,14 +844,7 @@ class EstimateEntryLayoutController:
             for col in range(table.columnCount())
             if not is_stretch_column(col)
         }
-        self._apply_non_autofit_column_layout(current_widths)
-
-    def _reset_columns_layout(self):
-        if self._is_continuous_column_autofit_enabled():
-            self._schedule_columns_autofit(delay_ms=0, force=True)
-            return
-        self._settings().remove(SettingsKey.UI_ESTIMATE_TABLE_COLUMN_WIDTHS)
-        self._apply_non_autofit_column_layout()
+        self._apply_column_layout(current_widths)
 
     def _load_table_font_size_setting(self):
         size = self._settings().get_int(
@@ -1099,7 +905,7 @@ class EstimateEntryLayoutController:
             self.host.item_table.horizontalHeader().setFixedHeight(
                 max(row_height + 2, header_height(self.host.item_table, 26))
             )
-            self._schedule_columns_autofit(delay_ms=0, force=True)
+            self.host._column_fit_timer.start()
             self.host.item_table.viewport().update()
             return True
         except Exception as exc:

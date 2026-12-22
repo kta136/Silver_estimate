@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import sys
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -24,6 +23,7 @@ from silverestimate.infrastructure.main_window_runtime import (
     MainWindowRuntime,
     build_main_window_runtime,
 )
+from silverestimate.ui.message_dialogs import ask
 
 if TYPE_CHECKING:
     from silverestimate.controllers.live_rate_controller import LiveRateController
@@ -74,7 +74,6 @@ class MainWindow(QMainWindow):
         self._taskbar_icon_handle: int | None = None
         self._menu_in_title_bar = False
         self._caption = ""
-        self._pending_status_message: Optional[tuple[str, int, str]] = None
         self.item_master_widget = None
         self.sales_report_widget: Optional["SalesReportWidget"] = None
         # Exists only while the Silver Bars screen is open.
@@ -139,7 +138,6 @@ class MainWindow(QMainWindow):
                 "Navigation menu initialization failed: %s", exc, exc_info=True
             )
         self._initialize_live_rate()
-        self._deliver_pending_status_message()
         self._runtime_services_initialized = True
 
     def _merge_menus_into_title_bar(self) -> None:
@@ -309,10 +307,6 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentWidget(self.estimate_widget)
 
         self.logger.info("Widgets initialized successfully")
-        try:
-            self.show_status_message("Ready", 2000, level="info")
-        except Exception as exc:
-            self.logger.debug("Failed to show initial status message: %s", exc)
 
     def _initialize_live_rate(self) -> None:
         controller = self.live_rate_controller
@@ -324,20 +318,6 @@ class MainWindow(QMainWindow):
             self.logger.debug(
                 "Live rate initialization failed: %s",
                 rate_error,
-                exc_info=True,
-            )
-
-    def _deliver_pending_status_message(self) -> None:
-        pending = getattr(self, "_pending_status_message", None)
-        if not pending:
-            return
-        self._pending_status_message = None
-        try:
-            self.show_status_message(*pending)
-        except Exception as exc:
-            self.logger.debug(
-                "Failed to deliver pending status message: %s",
-                exc,
                 exc_info=True,
             )
 
@@ -380,31 +360,14 @@ class MainWindow(QMainWindow):
     def show_status_message(
         self, message: str, timeout: int = 3000, level: str = "info"
     ) -> None:
-        """Display a transient status message inline within the estimate view."""
-        widget = getattr(self, "estimate_widget", None)
-        show_inline = getattr(widget, "show_inline_status", None)
-        if callable(show_inline):
-            try:
-                show_inline(message, timeout=timeout, level=level)
-            except Exception as exc:
-                self.logger.debug("Failed to show inline status message: %s", exc)
-            return
-        self._pending_status_message = (message, timeout, level)
-        try:
-            self.logger.info("Status: %s", message)
-        except Exception as exc:
-            self.logger.debug("Failed to log status message: %s", exc)
+        """Log routine progress; show a problem as a brief toast."""
+        self.logger.info("Status: %s", message)
+        if level != "info":
+            self.show_toast(message, timeout, level)
 
-    def reconfigure_rate_visibility_from_settings(self):
-        controller = self.live_rate_controller
-        if not controller:
-            return True
-        return controller.apply_visibility_settings()
-
-    def reconfigure_rate_timer_from_settings(self):
-        controller = self.live_rate_controller
-        if controller:
-            controller.apply_timer_settings()
+    def reconfigure_live_rate_from_settings(self) -> None:
+        if self.live_rate_controller is not None:
+            self.live_rate_controller.apply_settings()
 
     def show_estimate(self):
         return self.navigation_controller.show_estimate()
@@ -440,23 +403,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         """Handle window close event."""
-        catalog = getattr(self, "item_master_widget", None)
-        if catalog is not None and not catalog.confirm_discard_edits():
+        if not self._closing and not self._confirm_close():
             event.ignore()
             return
-        estimate_widget = getattr(self, "estimate_widget", None)
-        if estimate_widget and hasattr(estimate_widget, "confirm_exit"):
-            try:
-                if not estimate_widget.confirm_exit():
-                    event.ignore()
-                    return
-            except Exception as exc:
-                self.logger.debug("Estimate exit confirmation failed: %s", exc)
 
         self._closing = True
-        self._stop_entry_background_work()
-        self._stop_report_background_work()
-        self._stop_silver_bar_background_work()
+        self._stop_background_work()
         self.logger.info("Application closing")
         try:
             settings_service = self.settings_service
@@ -481,15 +433,6 @@ class MainWindow(QMainWindow):
             destroy_icon_handle(self._taskbar_icon_handle, logger=self.logger)
             self._taskbar_icon_handle = None
         try:
-            if sys.platform == "win32" and os.environ.get("SILVER_SHOW_CONSOLE") != "1":
-                from silverestimate.infrastructure.windows_integration import (
-                    hide_console_window,
-                )
-
-                hide_console_window()
-        except Exception as exc:
-            self.logger.debug("Failed to hide console window during shutdown: %s", exc)
-        try:
             app = QApplication.instance()
             if app:
                 app.quit()
@@ -497,19 +440,59 @@ class MainWindow(QMainWindow):
             self.logger.debug("Failed to quit QApplication cleanly: %s", exc)
         super().closeEvent(event)
 
-    def _stop_entry_background_work(self):
+    def _confirm_close(self) -> bool:
+        """Let each screen save or drop unfinished work; stay open if one cannot."""
+        try:
+            catalog = getattr(self, "item_master_widget", None)
+            if catalog is not None and not catalog.confirm_discard_edits():
+                return False
+            estimate = getattr(self, "estimate_widget", None)
+            confirm = getattr(estimate, "confirm_exit", None)
+            return not callable(confirm) or bool(confirm())
+        except Exception:
+            self.logger.exception("Could not check for unsaved work")
+            return ask(
+                self,
+                title="Close Silver Estimate?",
+                heading="Could not check for unsaved work.",
+                detail=(
+                    "An estimate or item on screen may have changes that are not "
+                    "saved. Closing now loses them."
+                ),
+                action_label="Close Anyway",
+                cancel_label="Go Back",
+                destructive=True,
+                default_to_cancel=True,
+            )
+
+    def close_after_restore(self) -> None:
+        """Confirm a finished restore and leave.
+
+        What is on screen belongs to the replaced data, so nothing more is asked
+        or saved, and autosave stops before the message can be shown.
+        """
+        self._closing = True
+        self._stop_background_work()
+        QMessageBox.information(
+            self,
+            "Backup Restored",
+            "The backup is now in place.\n\nSilver Estimate will close. Open it "
+            "again and sign in with your current password.",
+        )
+        self.close()
+
+    def _stop_background_work(self) -> None:
         stop = getattr(self.estimate_widget, "stop_background_work", None)
         if callable(stop):
             stop()
-
-    def _stop_report_background_work(self):
-        if self.sales_report_widget is not None:
-            self.sales_report_widget.shutdown_workers()
-
-    def _stop_silver_bar_background_work(self):
-        # Only open while the user is on that screen; see NavigationController.
-        if self.silver_bar_widget is not None:
-            self.silver_bar_widget.shutdown()
+        for widget, method in (
+            (self.sales_report_widget, "shutdown_workers"),
+            (self.item_master_widget, "shutdown_workers"),
+            # Only open while the user is on that screen; see NavigationController.
+            (self.silver_bar_widget, "shutdown"),
+        ):
+            if widget is not None:
+                getattr(widget, method)()
 
     def show_settings_dialog(self):
         """Show the centralized settings dialog."""

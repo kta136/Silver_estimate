@@ -125,7 +125,7 @@ release requirements. It is not compared with the retired M0 PyQt6 executable.
 
 ## Manual release smoke
 
-Before promoting a stable release, sign in to a copy of a live database with the frozen executable, reject plaintext and unsupported schemas, exercise local two-file-to-machine-bound migration, prove that a copied DB and backup fail under a foreign device secret, exercise encrypted backup/restore and copy-switch password rotation with injected interruption, and verify estimate/paging/rate/print workflows.
+Before promoting a stable release, sign in to a copy of a live database with the frozen executable, reject plaintext and unsupported schemas, prove that a copied DB and backup fail under a foreign device secret, exercise encrypted backup/restore and copy-switch password rotation with injected interruption, and verify estimate/paging/rate/print workflows.
 
 Normal runtime database files, WAL, and journals are SQLCipher encrypted. Production devices should still use Windows device encryption/BitLocker and a trusted account because SQLCipher does not protect live process memory, hibernation, or a compromised user.
 

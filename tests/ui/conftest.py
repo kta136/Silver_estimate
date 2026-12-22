@@ -58,8 +58,19 @@ class _EstimateSource:
             if (item := self.get_item_by_code(code)) is not None
         }
 
+    def estimate_exists(self, voucher_no):
+        checker = getattr(self.db, "estimate_exists", None)
+        return bool(checker(voucher_no)) if callable(checker) else False
+
     def save_estimate_atomic(
-        self, voucher_no, date, silver_rate, regular_items, return_items, totals
+        self,
+        voucher_no,
+        date,
+        silver_rate,
+        regular_items,
+        return_items,
+        totals,
+        **identity,
     ):
         saver = getattr(self.db, "save_estimate_atomic", None)
         if callable(saver):
@@ -70,6 +81,7 @@ class _EstimateSource:
                 list(regular_items or []),
                 list(return_items or []),
                 dict(totals or {}),
+                **identity,
             )
         return EstimateSaveResult(True)
 
@@ -84,7 +96,6 @@ def make_estimate_widget(qtbot, settings_stub):
 
     def make(db_manager, *, enable_draft_recovery=False):
         host = SimpleNamespace(
-            show_inline_status=lambda *args, **kwargs: None,
             show_silver_bars=lambda: None,
         )
         widget = EstimateEntryWidget(db_manager, host, _EstimateSource(db_manager))

@@ -33,6 +33,14 @@ def format_period(key: str) -> str:
         return key
 
 
+def _voucher_order(voucher: str) -> tuple[int, int, str]:
+    """Order numbered vouchers by number, then the rest by their text."""
+    try:
+        return 0, int(voucher), voucher
+    except ValueError:
+        return 1, 0, voucher.casefold()
+
+
 class SalesReportTableModel(QAbstractTableModel):
     WEIGHT_HEADERS = (
         "Sale\nNet (g)",
@@ -137,6 +145,9 @@ class SalesReportTableModel(QAbstractTableModel):
         def key(row):
             if column >= offset:
                 return row.weights.values()[column - offset]
+            if self.level == "voucher":
+                voucher = _voucher_order(row.key)
+                return voucher if column == 0 else (row.detail, voucher)
             return row.key if column == 0 else row.detail
 
         sort_model_rows(

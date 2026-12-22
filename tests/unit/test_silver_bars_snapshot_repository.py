@@ -117,6 +117,9 @@ def test_snapshot_repository_closes_connections_after_queries():
         def execute(self, query):
             self.begun = query
 
+        def create_function(self, *_args):
+            pass
+
         def cursor(self):
             return self.cursor_obj
 

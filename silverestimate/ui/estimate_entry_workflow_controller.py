@@ -56,23 +56,12 @@ class EstimateEntryWorkflowController:
         self._deleted_rows: list[tuple[int, EstimateEntryRowState]] = []
 
     def _commit_entry_editor(self) -> bool:
-        commit = getattr(self.host.item_table, "commit_active_editor", None)
-        if callable(commit):
-            was_dirty = self.host.has_unsaved_changes()
-            before = self.host.item_table.get_model().get_all_rows()
-            if not commit():
-                self.host._notify(
-                    "Finish or correct the highlighted cell first.",
-                    5000,
-                    level="warning",
-                )
-                return False
-            if (
-                not was_dirty
-                and self.host.item_table.get_model().get_all_rows() == before
-            ):
-                self.host._set_unsaved(False, force=True)
-        return True
+        if self.host.item_table.commit_active_editor():
+            return True
+        self.host._notify(
+            "Finish or correct the highlighted cell first.", 5000, level="warning"
+        )
+        return False
 
     def _update_row_undo_action(self) -> None:
         self.host.command_undo_row_action.setEnabled(bool(self._deleted_rows))
@@ -98,12 +87,6 @@ class EstimateEntryWorkflowController:
 
     def _parent_widget(self):
         return self.host
-
-    def generate_voucher(self):
-        if self.host.presenter:
-            self.host.presenter.generate_voucher()
-        self.host.delete_estimate_button.setEnabled(False)
-        self.host._estimate_loaded = False
 
     def load_estimate(self):
         if self.host.initializing or not self.host.presenter:
@@ -197,15 +180,22 @@ class EstimateEntryWorkflowController:
         snapshot = self._capture_snapshot()
         if not self._confirm_rows_without_weight(snapshot.rows):
             return False
-        self.host._status(f"Saving estimate {voucher_no}...", 2000)
 
         service = EstimateEntryPersistenceService(snapshot)
+        recovery = self.host.draft_recovery
         try:
+            chosen = self._settle_voucher_number(voucher_no)
+            if chosen is None:
+                return False
+            voucher_no, original = chosen
+            self.host._status(f"Saving estimate {voucher_no}...", 2000)
             outcome, preparation = service.execute_save(
                 voucher_no=voucher_no,
                 date=self.host.date_edit.date().toString("yyyy-MM-dd"),
                 note=self.host.note_edit.text().strip(),
                 save=self.host.presenter.save_estimate,
+                original_voucher_no=original,
+                draft_token=recovery.token if recovery is not None else None,
             )
 
             if outcome.success:
@@ -251,6 +241,80 @@ class EstimateEntryWorkflowController:
             )
         return False
 
+    def _settle_voucher_number(self, typed: str) -> tuple[str, str | None] | None:
+        """Decide what saving under ``typed`` means; None when the user goes back.
+
+        Returns the number to save under and the number the estimate was opened
+        with, which is None for a new estimate. A saved estimate is only ever
+        changed by the entry that opened it.
+        """
+        presenter = self.host.presenter
+        assert presenter is not None
+        original = self.host.open_voucher_no
+        taken = presenter.estimate_exists(typed)
+        if original is not None and not presenter.estimate_exists(original):
+            if not ask(
+                self._parent_widget(),
+                title="Estimate Was Deleted",
+                heading=f"Estimate {original} no longer exists.",
+                detail="Save what is on screen as a new estimate?",
+                action_label="Save as New",
+                cancel_label="Go Back",
+                default_to_cancel=True,
+            ):
+                return None
+            original = None
+        if original is None:
+            if not taken:
+                return typed, None
+            free = presenter.next_voucher_no()
+            if not ask(
+                self._parent_widget(),
+                title="Number Already Used",
+                heading=f"Estimate {typed} already exists.",
+                detail=(
+                    "It will not be replaced. To change it, open it first.\n\n"
+                    f"The next free number is {free}."
+                ),
+                action_label=f"Save as {free}",
+                cancel_label="Go Back",
+            ):
+                self._focus_voucher_number()
+                return None
+            self.host.set_voucher_number(free)
+            return free, None
+        if typed == original:
+            return typed, original
+        if taken:
+            QMessageBox.warning(
+                self._parent_widget(),
+                "Number Already Used",
+                f"Estimate {typed} already exists, so estimate {original} cannot "
+                "take that number. Nothing was saved.\n\n"
+                f"Type a free number, or type {original} to keep it.",
+            )
+            self._focus_voucher_number()
+            return None
+        if not ask(
+            self._parent_widget(),
+            title="Change Voucher Number",
+            heading=f"Change estimate {original} to {typed}?",
+            detail=(
+                "The same estimate and its silver bars move to the new number. "
+                f"There will be no estimate {original} any more."
+            ),
+            action_label="Change Number",
+            cancel_label="Go Back",
+            default_to_cancel=True,
+        ):
+            self._focus_voucher_number()
+            return None
+        return typed, original
+
+    def _focus_voucher_number(self) -> None:
+        self.host.voucher_edit.setFocus()
+        self.host.voucher_edit.selectAll()
+
     def _confirm_rows_without_weight(
         self, rows: tuple[EstimateEntryRowState, ...]
     ) -> bool:
@@ -284,6 +348,8 @@ class EstimateEntryWorkflowController:
         if not self._commit_entry_editor():
             return False
         if not self.host.has_unsaved_changes():
+            if self.host.draft_recovery is not None:
+                self.host.draft_recovery.drop_abandoned_copy()
             return True
         reply = ask_save_discard(
             self._parent_widget(),
@@ -349,7 +415,8 @@ class EstimateEntryWorkflowController:
         return " · ".join(parts)
 
     def delete_current_estimate(self):
-        voucher_no = self.host.voucher_edit.text().strip()
+        # The number box may hold another number; delete only what is open.
+        voucher_no = self.host.open_voucher_no
         if not voucher_no:
             return
 
@@ -385,6 +452,12 @@ class EstimateEntryWorkflowController:
         pm = PrintManager(self.host.db_manager, print_font=current_font)
         try:
             estimate_data = self._build_current_estimate_preview_data(voucher_no)
+        except SaveValidationError as exc:
+            QMessageBox.warning(
+                self._parent_widget(), "Check the Estimate Rows", str(exc)
+            )
+            self._focus_invalid_row(exc.row_errors)
+            return
         except ValueError as exc:
             message = str(exc)
             if message == "No valid items found to save.":
@@ -457,10 +530,7 @@ class EstimateEntryWorkflowController:
             self.host.last_balance_silver = 0.0
             self.host.last_balance_amount = 0.0
 
-            if self.host.return_mode:
-                self.toggle_return_mode()
-            if self.host.silver_bar_mode:
-                self.toggle_silver_bar_mode()
+            self._set_mode(returns=False, silver_bars=False)
 
             self.host.table_controller.clear_all_rows()
             self.host.table_controller.add_empty_row()
@@ -472,11 +542,9 @@ class EstimateEntryWorkflowController:
             self.host.processing_cell = False
             self.host.item_table.blockSignals(False)
             self.host._pop_unsaved_block()
-            QTimer.singleShot(
-                50, lambda: self.host.table_controller.focus_on_code_column(0)
-            )
         self.host._set_unsaved(False, force=True)
         self._clear_row_undo()
+        self.host.table_controller.open_cell(0, COL_CODE)
 
     def confirm_exit(self) -> bool:
         return self._confirm_unsaved("exiting")
@@ -486,26 +554,28 @@ class EstimateEntryWorkflowController:
             self.host.presenter.open_history()
 
     def toggle_return_mode(self, *_args):
-        if not self.host.return_mode and self.host.silver_bar_mode:
-            self.host.silver_bar_mode = False
-            self.host.silver_bar_toggle_button.setChecked(False)
-
-        self.host.return_mode = not self.host.return_mode
-        self.host.return_toggle_button.setChecked(self.host.return_mode)
-
-        self._sync_mode_controls()
-        self._finalize_mode_change()
+        self._change_mode(returns=not self.host.return_mode, silver_bars=False)
 
     def toggle_silver_bar_mode(self, *_args):
-        if not self.host.silver_bar_mode and self.host.return_mode:
-            self.host.return_mode = False
-            self.host.return_toggle_button.setChecked(False)
+        self._change_mode(returns=False, silver_bars=not self.host.silver_bar_mode)
 
-        self.host.silver_bar_mode = not self.host.silver_bar_mode
-        self.host.silver_bar_toggle_button.setChecked(self.host.silver_bar_mode)
+    def _change_mode(self, *, returns: bool, silver_bars: bool) -> None:
+        # Finish the open cell while it still belongs to the line being typed.
+        if not self._commit_entry_editor():
+            returns, silver_bars = self.host.return_mode, self.host.silver_bar_mode
+            self._set_mode(returns=returns, silver_bars=silver_bars)
+            return
+        self._set_mode(returns=returns, silver_bars=silver_bars)
+        self.host.layout_controller.grow_columns_to_content()
+        self.host.focus_on_empty_row(update_visuals=True)
 
+    def _set_mode(self, *, returns: bool, silver_bars: bool) -> None:
+        self.host.return_mode = returns
+        self.host.silver_bar_mode = silver_bars
+        self.host.return_toggle_button.setChecked(returns)
+        self.host.silver_bar_toggle_button.setChecked(silver_bars)
         self._sync_mode_controls()
-        self._finalize_mode_change()
+        self.host._update_mode_tooltip()
 
     def _sync_mode_controls(self) -> None:
         if self.host.return_mode:
@@ -520,16 +590,14 @@ class EstimateEntryWorkflowController:
 
         refresh_widget_style(self.host.mode_indicator_label)
 
-    def _finalize_mode_change(self) -> None:
-        self.host.table_controller._get_table_adapter().refresh_empty_row_type()
-        self.host.layout_controller.grow_columns_to_content()
-        self.host.focus_on_empty_row(update_visuals=True)
-        self.host._update_mode_tooltip()
-
     def delete_current_row(self):
-        row = self.host.item_table.currentRow()
+        table = self.host.item_table
+        row = table.currentRow()
         if row < 0:
             return
+        if table.currentIndex().column() != COL_CODE:
+            # Undo then brings back what was being typed as well.
+            table.commit_active_editor()
         rows = self.host.item_table.get_all_rows()
         # Nothing was entered on the entry row; keep it in place.
         if (
@@ -554,9 +622,9 @@ class EstimateEntryWorkflowController:
         if self.host.item_table.rowCount() == 0:
             self.host.table_controller.add_empty_row()
 
-        new_row = min(row, self.host.item_table.rowCount() - 1)
-        QTimer.singleShot(
-            0, lambda: self.host.item_table.setCurrentCell(new_row, COL_CODE)
+        # At once, so pressing the shortcut again takes the row now shown here.
+        self.host.table_controller.open_cell(
+            min(row, self.host.item_table.rowCount() - 1), COL_CODE
         )
 
     def prompt_item_selection(self, code: str) -> Optional[Dict]:
@@ -566,9 +634,6 @@ class EstimateEntryWorkflowController:
         if dialog.exec() == QDialog.DialogCode.Accepted:
             return cast(Optional[Dict], dialog.get_selected_item())
         return None
-
-    def focus_after_item_lookup(self, row_index: int) -> None:
-        self.host.table_controller._schedule_cell_edit(row_index, COL_GROSS)
 
     def open_history_dialog(self) -> Optional[str]:
         from silverestimate.ui.estimate_history import EstimateHistoryDialog
@@ -584,12 +649,29 @@ class EstimateEntryWorkflowController:
                 if dialog.exec() == QDialog.DialogCode.Accepted
                 else None
             )
+            if self.host.open_voucher_no in dialog.deleted_vouchers:
+                self._release_deleted_estimate()
         finally:
             dialog.shutdown_workers()
             dialog.deleteLater()
         if voucher and self._confirm_history_replacement():
             return str(voucher)
         return None
+
+    def _release_deleted_estimate(self) -> None:
+        """Stop editing an estimate that was just deleted in History."""
+        voucher_no = self.host.open_voucher_no
+        if not self.host.has_unsaved_changes():
+            self.clear_form(confirm=False)
+            return
+        self.host._estimate_loaded = False
+        self.host.delete_estimate_button.setEnabled(False)
+        self.host._notify(
+            f"Estimate {voucher_no} was deleted. Your unsaved changes are still "
+            "here as a new estimate.",
+            6000,
+            level="warning",
+        )
 
     def _confirm_history_replacement(self) -> bool:
         return self._confirm_unsaved("opening the selected estimate")
@@ -714,7 +796,7 @@ class EstimateEntryWorkflowController:
 
             self.host.table_controller.add_empty_row()
             self.host.totals_controller.calculate_totals()
-            self.host.layout_controller._schedule_columns_autofit(force=True)
+            self.host._column_fit_timer.start()
             self.host._estimate_loaded = True
 
             self.host.delete_estimate_button.setEnabled(True)
@@ -737,6 +819,10 @@ class EstimateEntryWorkflowController:
             self.host.item_table.blockSignals(False)
             self.host._pop_unsaved_block()
             self.host._set_unsaved(False if applied else previous_dirty, force=True)
+            if applied:
+                # Once the key press that asked for the estimate is over, so
+                # the same Enter does not also reach the grid.
+                QTimer.singleShot(0, self.host, self.host.focus_on_empty_row)
 
     def refresh_silver_rate(self):
         """Ask the live-rate controller, which owns the feed, for a fresh rate."""
@@ -776,13 +862,8 @@ class EstimateEntryWorkflowController:
             date=voucher_date,
             note=voucher_note,
         )
-        if preparation.skipped_rows:
-            skipped = ", ".join(str(row) for row in preparation.skipped_rows)
-            self.host._notify(
-                f"Left out of the preview, rows with errors: {skipped}",
-                6000,
-                level="warning",
-            )
+        if preparation.row_errors:
+            raise SaveValidationError(preparation.row_errors, action="printing")
 
         item_codes = [
             item.code
@@ -833,7 +914,8 @@ class EstimateEntryWorkflowController:
         return {
             "_preview_state": (
                 "Unsaved draft"
-                if self.host.has_unsaved_changes() or not self.host._estimate_loaded
+                if self.host.has_unsaved_changes()
+                or self.host.open_voucher_no != (shown_voucher or voucher_no)
                 else "Saved estimate"
             ),
             "header": {

@@ -435,8 +435,8 @@ def test_set_data_unchanged_code_is_noop_without_signals(model):
     assert changed_events == []
 
 
-def test_set_data_unchanged_non_code_still_emits_signals(model):
-    """Unchanged non-code edits should still emit signals for navigation flows."""
+def test_set_data_unchanged_value_changes_and_reports_nothing(model):
+    """Passing through a cell must not recalculate an old line's amounts."""
     model.add_row(EstimateEntryRowState(code="KEEP1", purity=91.6, wage_rate=10.0))
 
     detailed_events = []
@@ -449,8 +449,8 @@ def test_set_data_unchanged_non_code_still_emits_signals(model):
 
     assert model.data(index, Qt.ItemDataRole.DisplayRole) == "91.60"
     assert model.data(index, Qt.ItemDataRole.EditRole) == 91.6
-    assert len(detailed_events) == 1
-    assert len(changed_events) == 1
+    assert detailed_events == []
+    assert changed_events == []
 
 
 def test_set_row(model):

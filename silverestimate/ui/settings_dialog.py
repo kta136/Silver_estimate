@@ -243,6 +243,7 @@ class SettingsDialog(QDialog):
                 delete_all_data=self.main_window.delete_all_data,
                 restore_item_catalog=self.main_window.show_catalog_restore_dialog,
                 create_item_catalog_backup=self.main_window.show_catalog_backup_dialog,
+                close_after_restore=self.main_window.close_after_restore,
             ),
         )
         self._security_settings_controller = SettingsSecurityController(
@@ -639,10 +640,7 @@ class SettingsDialog(QDialog):
 
             # Live Rates settings
             self._live_rates_page.save()
-            if hasattr(self.main_window, "reconfigure_rate_visibility_from_settings"):
-                self.main_window.reconfigure_rate_visibility_from_settings()
-            if hasattr(self.main_window, "reconfigure_rate_timer_from_settings"):
-                self.main_window.reconfigure_rate_timer_from_settings()
+            self.main_window.reconfigure_live_rate_from_settings()
 
             logging_state = self.logging_page.apply()
             logger.info("Applied logging settings: %s", logging_state)

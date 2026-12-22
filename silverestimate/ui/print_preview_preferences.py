@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass
 from typing import Callable
 
+from PySide6.QtGui import QPageLayout
 from PySide6.QtPrintSupport import QPrinter, QPrintPreviewWidget
 
 from silverestimate.infrastructure.settings import SettingsKey, get_app_settings
 
-from .print_page_settings import save_printer_page_settings
-from .print_payload_builder import PrintPreviewPayload
+from .print_page_settings import DEFAULT_PREVIEW_ZOOM, save_page_layout_changes
 
 LOGGER = logging.getLogger(__name__)
 
@@ -22,7 +23,7 @@ class PreviewZoomPreference:
     """Normalized preview zoom preference."""
 
     use_fit_width: bool
-    factor: float = 1.25
+    factor: float = DEFAULT_PREVIEW_ZOOM
 
 
 class PrintPreviewPreferences:
@@ -41,10 +42,9 @@ class PrintPreviewPreferences:
         if not has_saved_zoom:
             return PreviewZoomPreference(use_fit_width=True)
 
-        default_zoom = 1.25
         zoom_factor = settings.get_float(
             SettingsKey.PRINT_PREVIEW_ZOOM,
-            default_zoom,
+            DEFAULT_PREVIEW_ZOOM,
             minimum=0.1,
             maximum=5.0,
         )
@@ -54,44 +54,55 @@ class PrintPreviewPreferences:
         )
 
     def apply_initial_zoom(
-        self,
-        preview_widget: QPrintPreviewWidget | None,
-    ) -> None:
-        if not preview_widget:
-            LOGGER.warning("Could not find QPrintPreviewWidget to set zoom.")
-            return
-        try:
-            preference = self.load_zoom()
-            if preference.use_fit_width:
-                preview_widget.setZoomMode(QPrintPreviewWidget.ZoomMode.FitToWidth)
-                return
+        self, preview_widget: QPrintPreviewWidget
+    ) -> PreviewZoomPreference:
+        """Open at the saved zoom and return it, to notice a change on closing."""
+        preference = self.load_zoom()
+        if preference.use_fit_width:
+            preview_widget.setZoomMode(QPrintPreviewWidget.ZoomMode.FitToWidth)
+        else:
             preview_widget.setZoomMode(QPrintPreviewWidget.ZoomMode.CustomZoom)
             preview_widget.setZoomFactor(preference.factor)
-        except Exception as exc:
-            LOGGER.warning("Error setting initial zoom: %s", exc)
+        return preference
 
-    def save_zoom(self, preview_widget: QPrintPreviewWidget | None) -> None:
-        if not preview_widget:
-            return
-        try:
-            zoom_factor = float(preview_widget.zoomFactor())
-            get_app_settings().set(SettingsKey.PRINT_PREVIEW_ZOOM, zoom_factor)
-            LOGGER.debug("Saved preview zoom: %s", zoom_factor)
-        except Exception as exc:
-            LOGGER.warning("Could not save preview zoom: %s", exc)
-
-    def save_preview_defaults(
+    def save_changed_zoom(
         self,
-        printer: QPrinter,
-        payload: PrintPreviewPayload,
+        preview_widget: QPrintPreviewWidget,
+        opened_at: PreviewZoomPreference,
     ) -> None:
-        try:
-            settings = get_app_settings()
-            save_printer_page_settings(settings, printer)
-            self._save_payload_defaults(settings, payload)
-            settings.sync()
-        except Exception as exc:
-            LOGGER.warning("Could not persist preview defaults: %s", exc)
+        """Remember the zoom only if the user changed it in this preview."""
+        settings = get_app_settings()
+        mode = preview_widget.zoomMode()
+        if mode == QPrintPreviewWidget.ZoomMode.FitToWidth:
+            # Its factor follows the window, so fit-width is the absence of one.
+            if not opened_at.use_fit_width:
+                settings.remove(SettingsKey.PRINT_PREVIEW_ZOOM)
+            return
+        factor = float(preview_widget.zoomFactor())
+        if (
+            mode == QPrintPreviewWidget.ZoomMode.CustomZoom
+            and not opened_at.use_fit_width
+            and math.isclose(factor, opened_at.factor, rel_tol=1e-3)
+        ):
+            return
+        settings.set(SettingsKey.PRINT_PREVIEW_ZOOM, factor)
+
+    def remember_page_layout_changes(
+        self,
+        before: QPageLayout,
+        after: QPageLayout,
+        *,
+        include_margins: bool = True,
+    ) -> None:
+        """Keep the page choices the user just made in the preview."""
+        save_page_layout_changes(
+            get_app_settings(), before, after, include_margins=include_margins
+        )
+
+    def remember_tunch_visibility(self, visible: bool) -> None:
+        get_app_settings().set(SettingsKey.PRINT_SHOW_TUNCH, bool(visible))
+        if self._persist_tunch_visibility is not None:
+            self._persist_tunch_visibility(bool(visible))
 
     def remember_selected_printer(self, printer: QPrinter) -> None:
         try:
@@ -115,17 +126,6 @@ class PrintPreviewPreferences:
 
     def remember_export_directory(self, directory: str) -> None:
         get_app_settings().set(SettingsKey.PRINT_LAST_EXPORT_DIR, directory)
-
-    def _save_payload_defaults(
-        self,
-        settings,
-        payload: PrintPreviewPayload,
-    ) -> None:
-        if payload.document_kind != "estimate":
-            return
-        settings.set(SettingsKey.PRINT_SHOW_TUNCH, bool(payload.show_tunch))
-        if self._persist_tunch_visibility is not None:
-            self._persist_tunch_visibility(bool(payload.show_tunch))
 
 
 __all__ = ["PreviewZoomPreference", "PrintPreviewPreferences"]

@@ -184,6 +184,7 @@ def test_settings_range_button_uses_injected_command(qtbot):
     actions = DataManagementActions(
         *(lambda: None for _ in range(4)),
         delete_vouchers_by_range=lambda: calls.append(True),
+        close_after_restore=lambda: None,
     )
     page = DataManagementPage(SettingsDataController(lambda: None, actions))
     qtbot.addWidget(page)

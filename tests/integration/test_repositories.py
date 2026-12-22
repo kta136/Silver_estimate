@@ -12,6 +12,7 @@ from silverestimate.persistence.items_repository import (
     ItemsRepository,
     fetch_item_catalog_page,
 )
+from silverestimate.persistence.repository_results import RepositoryFailureKind
 from silverestimate.persistence.silver_bar_command_repository import (
     SilverBarCommandRepository,
 )
@@ -261,18 +262,48 @@ def test_items_repository_returns_plain_dicts(fake_db):
     assert isinstance(refetched, dict)
 
 
-def test_items_repository_search_uses_prefix_then_contains_fallback(fake_db):
+def test_items_repository_search_matches_anywhere_with_prefix_matches_first(fake_db):
     repo = ItemsRepository(fake_db)
-    repo.add_item("ABC001", "Alpha Brace", 91.0, "WT", 5.0)
-    repo.add_item("XABC99", "X-Ray", 91.0, "WT", 5.0)
+    repo.add_item("PABC01", "Plain", 91.0, "WT", 5.0)
+    repo.add_item("ZABC99", "X-Ray", 91.0, "WT", 5.0, tunch="50%_off")
+    repo.add_item("ZZ1", "Abacus", 91.0, "WT", 5.0)
+    repo.add_item("ZZ2", "Other", 91.0, "WT", 5.0, tunch="AB note")
 
-    prefix_rows = repo.search_items("AB")
-    assert [row["code"] for row in prefix_rows] == ["ABC001"]
+    def codes(term):
+        return [row["code"] for row in repo.search_items(term)]
 
-    fallback_rows = repo.search_items("BC99")
-    assert [row["code"] for row in fallback_rows] == ["XABC99"]
+    # Matches at the start come first, whichever field they are in.
+    assert codes("ab") == ["ZZ1", "ZZ2", "PABC01", "ZABC99"]
+    assert codes("BC99") == ["ZABC99"]
+    # One character is enough, also in the middle.
+    assert codes("x") == ["ZABC99"]
+    assert codes("9") == ["ZABC99"]
+    assert codes("Q") == []
+    # Characters with a meaning in LIKE are only themselves.
+    assert codes("%") == codes("_") == codes("0%_o") == ["ZABC99"]
+    assert codes("\\") == []
 
-    assert repo.search_items("Q") == []
+
+@pytest.mark.parametrize("limit", [1, 2, 3])
+def test_item_search_pages_continue_from_prefix_matches_into_the_rest(fake_db, limit):
+    repo = ItemsRepository(fake_db)
+    for code in ("AB1", "AB2", "AB3", "XAB1", "XAB2", "CAB", "OTHER"):
+        repo.add_item(code, "Item", 91.0, "WT", 5.0)
+    expected = ["AB1", "AB2", "AB3", "CAB", "XAB1", "XAB2"]
+
+    found, cursor = [], None
+    while True:
+        page = fetch_item_catalog_page(
+            fake_db.cursor, "ab", page_cursor=cursor, limit=limit
+        )
+        assert page.total == len(expected)
+        found.extend(row["code"] for row in page.items)
+        assert all("match_rank" not in row for row in page.items)
+        if page.next_cursor is None:
+            break
+        cursor = page.next_cursor
+
+    assert found == expected
 
 
 def test_items_repository_batch_fetch_returns_normalized_codes(fake_db):
@@ -488,9 +519,11 @@ def test_silver_bar_repository_reactivates_an_issued_list(fake_db):
     assert issued_date is not None
     assert statuses == {"Issued"}
 
-    assert commands.reactivate_list(list_id)
+    assert commands.reactivate_list(list_id).succeeded
     assert list_state() == (None, {"Assigned"})
-    assert commands.reactivate_list(list_id) is False
+    again = commands.reactivate_list(list_id)
+    assert again.failure.kind == RepositoryFailureKind.CONFLICT
+    assert again.failure.message
 
 
 def test_estimate_repository_load_preserves_item_types(fake_db):
@@ -583,13 +616,15 @@ def test_silver_bar_repository_handles_missing_database_runtime() -> None:
     commands = SilverBarCommandRepository(db)
     queries = SilverBarQueryRepository(db)
 
-    assert commands.reactivate_list(1) is False
-    assert queries.get_silver_bars() == []
+    assert commands.reactivate_list(1).failure.kind == RepositoryFailureKind.STORAGE
+    # "No bars" would read as an answer; there was nothing to ask.
+    with pytest.raises(RuntimeError, match="No database connection"):
+        queries.get_silver_bars()
     assert commands.delete_bars_for_estimate("1") == (0, set())
     assert commands.cleanup_empty_lists([1]) is None
 
 
-def test_silver_bar_repository_storage_errors_are_contained(fake_db) -> None:
+def test_silver_bar_repository_storage_errors_are_not_empty_answers(fake_db) -> None:
     class ErrorCursor:
         rowcount = 0
         lastrowid = None
@@ -604,8 +639,9 @@ def test_silver_bar_repository_storage_errors_are_contained(fake_db) -> None:
     commands = SilverBarCommandRepository(fake_db)
     queries = SilverBarQueryRepository(fake_db)
 
-    assert commands.reactivate_list(1) is False
-    assert queries.get_silver_bars() == []
+    assert commands.reactivate_list(1).failure
+    with pytest.raises(sqlite3.OperationalError, match="injected storage fault"):
+        queries.get_silver_bars()
     with pytest.raises(sqlite3.OperationalError, match="injected storage fault"):
         commands.delete_bars_for_estimate("1")
     assert commands.cleanup_empty_lists([1]) is None

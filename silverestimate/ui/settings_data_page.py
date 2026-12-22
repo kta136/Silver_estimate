@@ -20,9 +20,10 @@ from PySide6.QtWidgets import (
 )
 
 from silverestimate.infrastructure.settings import SettingsKey, get_app_settings
+from silverestimate.ui.database_maintenance import run_database_maintenance
 from silverestimate.ui.display_formatting import format_local_timestamp
 from silverestimate.ui.maintenance_progress import MaintenanceProgressDialog
-from silverestimate.ui.message_dialogs import ask_text
+from silverestimate.ui.message_dialogs import ask_text, with_details
 
 if TYPE_CHECKING:
     from silverestimate.persistence.database_manager import DatabaseManager
@@ -37,13 +38,6 @@ def format_backup_time(stamp: str | None) -> str:
     return format_local_timestamp(stamp)
 
 
-def with_restart_note(message: str) -> str:
-    """Say plainly that a checked restore is applied at the next start."""
-    note = "The backup was checked. Restart the app to load its data."
-    message = (message or "").strip()
-    return f"{note}\n\n{message}" if message and note not in message else note
-
-
 @dataclass(frozen=True)
 class DataManagementActions:
     """High-level application commands surfaced by the data page."""
@@ -53,6 +47,7 @@ class DataManagementActions:
     restore_item_catalog: Callable[[], object]
     create_item_catalog_backup: Callable[[], object]
     delete_vouchers_by_range: Callable[[], object]
+    close_after_restore: Callable[[], object]
 
 
 @dataclass(frozen=True)
@@ -123,20 +118,34 @@ class SettingsDataController:
             return DataActionResult(False, str(exc))
         return self._maintenance_result(outcome, destination)
 
-    def stage_database_restore(
+    def restore_database(
         self,
         archive_path: str,
         password: str,
+        parent: QWidget | None = None,
     ) -> DataActionResult:
+        """Put a backup in place of the live data, or change nothing at all."""
         database = self._database_provider()
         if database is None:
             return DataActionResult(False, "Database is unavailable.")
+        restored: list[DataActionResult] = []
+
+        def restore(worker: DatabaseManager) -> None:
+            outcome = worker.restore_encrypted_backup(archive_path, password)
+            restored.append(self._maintenance_result(outcome, archive_path))
+
         try:
-            outcome = database.stage_encrypted_restore(archive_path, password)
+            run_database_maintenance(database, restore, "Restoring Backup", parent)
         except Exception as exc:
             LOGGER.error("Encrypted database restore failed: %s", exc, exc_info=True)
-            return DataActionResult(False, str(exc))
-        return self._maintenance_result(outcome, archive_path)
+            # Reopening can still fail after the data was replaced. That is a
+            # finished restore, and the app closes next either way.
+            if not restored:
+                return DataActionResult(False, str(exc))
+        return restored[0]
+
+    def close_after_restore(self) -> None:
+        self._actions.close_after_restore()
 
     @staticmethod
     def ensure_backup_suffix(path: str) -> str:
@@ -147,10 +156,7 @@ class SettingsDataController:
         message = str(getattr(outcome, "message", "") or "")
         path = getattr(outcome, "path", None)
         status = getattr(outcome, "status", None)
-        succeeded = status is None or getattr(status, "name", "") in {
-            "SUCCESS",
-            "STAGED_RESTART_REQUIRED",
-        }
+        succeeded = getattr(status, "name", "") == "SUCCESS"
         return DataActionResult(
             succeeded=succeeded,
             message=message,
@@ -379,16 +385,14 @@ class DataManagementPage(QWidget):
             "Restore Database from Backup..."
         )
         self.restore_database_backup_button.setToolTip(
-            "Validate and stage an encrypted restore; activation requires restart"
+            "Replace the current data with an encrypted backup, then close the app"
         )
-        self.restore_database_backup_button.clicked.connect(
-            self._stage_database_restore
-        )
+        self.restore_database_backup_button.clicked.connect(self._restore_database)
         layout.addLayout(
             self._action_row(
                 self.restore_database_backup_button,
-                "Checks a backup file now and replaces the current data the next "
-                "time the app starts.",
+                "Checks a backup file, replaces the current data with it and closes "
+                "the app.",
             )
         )
 
@@ -471,7 +475,7 @@ class DataManagementPage(QWidget):
         else:
             QMessageBox.critical(self, "Backup Not Created", result.message)
 
-    def _stage_database_restore(self) -> None:
+    def _restore_database(self) -> None:
         path, _selected_filter = QFileDialog.getOpenFileName(
             self,
             "Restore Encrypted Database Backup",
@@ -482,30 +486,33 @@ class DataManagementPage(QWidget):
             return
         password = ask_text(
             self,
-            title="Backup Password",
-            heading="Main password of this backup",
+            title="Restore Database",
+            heading="Replace the current data with this backup?",
             detail=(
+                "Every estimate, item, silver bar and list now in the app is "
+                "replaced by what is in the backup, including any unfinished "
+                "estimate. The app then closes.\n\n"
                 "Enter the main password that was in use when the backup was "
                 "made. It can differ from today's password."
             ),
-            action_label="Check Backup",
+            action_label="Restore and Close",
             password=True,
         )
-        if password is None:
+        if password is None or self._maintenance_active:
             return
-        controller = self._controller.for_worker()
-        result = self._run_maintenance(
-            lambda: controller.stage_database_restore(path, password),
-            "Validating and Staging Restore",
-        )
+        self._maintenance_active = True
+        try:
+            result = self._controller.restore_database(path, password, self)
+        finally:
+            self._maintenance_active = False
         if result.succeeded:
-            QMessageBox.information(
-                self,
-                "Restore Ready",
-                with_restart_note(result.message),
-            )
+            self._controller.close_after_restore()
         else:
-            QMessageBox.critical(self, "Backup Not Restored", result.message)
+            QMessageBox.critical(
+                self,
+                "Backup Not Restored",
+                with_details("The current data was not changed.", result.message),
+            )
 
     def _run_command(
         self,

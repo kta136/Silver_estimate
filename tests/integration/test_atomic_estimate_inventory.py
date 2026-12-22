@@ -31,6 +31,7 @@ def _bar(key="bar-a", weight=5, purity=99):
 
 
 def _save(db, bars, *, voucher="1", note="Original", regular=None):
+    """Save the estimate, as its open entry when it is already saved."""
     return db.save_estimate_atomic(
         voucher,
         "2026-09-05",
@@ -38,6 +39,7 @@ def _save(db, bars, *, voucher="1", note="Original", regular=None):
         [regular_item(line_key="regular")] if regular is None else regular,
         [return_item(line_key="return"), *bars],
         estimate_totals(note=note),
+        original_voucher_no=voucher if db.estimate_exists(voucher) else None,
     )
 
 
@@ -66,7 +68,7 @@ def _protect(db, bar_id, state):
     if state in ("issued", "returned"):
         db.issue_printed_list(snapshot.list_id, snapshot.signature).unwrap()
     if state == "returned":
-        assert db.reactivate_silver_bar_list(snapshot.list_id)
+        assert db.reactivate_silver_bar_list(snapshot.list_id).succeeded
         db.remove_list_bars(snapshot.list_id, [bar_id]).unwrap()
 
 
@@ -132,11 +134,45 @@ def test_protected_bar_edits_roll_back_the_entire_estimate(inventory_db, state, 
         desired.append(bar)
     result = _save(db, desired, note="Must not commit", regular=regular)
     assert not result.success
-    assert "transfer history" in result.error_detail
+    assert "in a list or has been issued" in result.error_detail
     assert result.bars_added == result.bars_updated == result.bars_removed == 0
     assert _snapshot(db) == before
     assert not db.conn.in_transaction
     assert _save(db, [_bar(), _bar("free", 7)]).success
+
+
+def test_a_bar_listed_by_mistake_can_be_corrected_and_removed(inventory_db):
+    db = inventory_db
+    assert _save(db, [_bar()]).success
+    bar_id = _bars(db)["bar-a"]["bar_id"]
+    _protect(db, bar_id, "assigned")
+    assert not _save(db, [_bar(weight=6)]).success
+
+    [listed] = db.conn.execute("SELECT list_id FROM silver_bars").fetchone()
+    db.remove_list_bars(listed, [bar_id]).unwrap()
+    corrected = _save(db, [_bar(weight=6)])
+    assert corrected.success and corrected.bars_updated == 1
+    assert _bars(db)["bar-a"]["bar_id"] == bar_id
+    assert _bars(db)["bar-a"]["weight"] == 6
+    removed = _save(db, [])
+    assert removed.success and removed.bars_removed == 1
+    assert not _bars(db)
+
+
+@pytest.mark.parametrize("state", [None, "assigned", "issued"])
+def test_stock_follows_a_corrected_fine_weight_until_the_bar_is_committed(
+    inventory_db, state
+):
+    db = inventory_db
+    wrong = _bar()
+    wrong["fine"] = 1.0
+    assert _save(db, [wrong]).success
+    if state:
+        _protect(db, _bars(db)["bar-a"]["bar_id"], state)
+    result = _save(db, [_bar()])
+    assert result.success
+    assert result.bars_updated == (0 if state else 1)
+    assert _bars(db)["bar-a"]["fine_weight"] == (1.0 if state else 4.95)
 
 
 @pytest.mark.parametrize("state", ["assigned", "issued", "returned"])
@@ -310,7 +346,7 @@ def test_existing_schema_gains_transfer_lookup_index_without_changing_records(
         assert _save(db, [_bar()]).success
     finally:
         db.conn.set_trace_callback(None)
-    query = next(sql for sql in statements if "AS has_transfers" in sql)
+    query = next(sql for sql in statements if "AS was_issued" in sql)
     plan = "\n".join(row[3] for row in db.conn.execute("EXPLAIN QUERY PLAN " + query))
-    assert "USING COVERING INDEX idx_bar_transfers_bar" in plan
+    assert "USING INDEX idx_bar_transfers_bar" in plan
     assert "SCAN transfers" not in plan

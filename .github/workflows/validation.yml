@@ -32,6 +32,8 @@ jobs:
         run: uv run nox -s mypy
       - name: Tests
         run: uv run nox -s tests
+      - name: Full start-up smoke tests
+        run: uv run nox -s smoke_ui
       - name: Dependency advisories (report only)
         run: uv run nox -s audit
         continue-on-error: true

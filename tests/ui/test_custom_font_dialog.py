@@ -27,3 +27,12 @@ def test_custom_font_dialog_returns_selected_font(qtbot):
         assert selected.bold() is True
     finally:
         dialog.deleteLater()
+
+
+def test_print_font_size_stops_where_a_report_still_fits(qtbot):
+    dialog = CustomFontDialog(initial_font=QFont("Arial", 10))
+    qtbot.addWidget(dialog)
+
+    dialog.size_spinbox.setValue(60)
+
+    assert dialog.get_selected_font().pointSizeF() == pytest.approx(20)

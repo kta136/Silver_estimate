@@ -7,7 +7,7 @@ from typing import Callable
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QFont
-from PySide6.QtPrintSupport import QPrinter
+from PySide6.QtPrintSupport import QPrinter, QPrintPreviewWidget
 
 from .print_payload_builder import PrintDocument, PrintPreviewPayload
 from .print_preview_dialog import PrintPreviewDialog
@@ -18,7 +18,10 @@ from .print_preview_output import (
     PrintPreviewOutputController,
 )
 from .print_preview_page_setup import PrintPreviewPageSetupController
-from .print_preview_preferences import PrintPreviewPreferences
+from .print_preview_preferences import (
+    PreviewZoomPreference,
+    PrintPreviewPreferences,
+)
 from .print_preview_session import PrintPreviewSession
 from .print_preview_toolbar import PrintPreviewToolbarBuilder
 from .window_sizing import resize_to_available_screen
@@ -81,7 +84,7 @@ class PrintPreviewController:
         session.bind_renderer()
 
         preview_widget = session.preview_widget
-        self._preferences.apply_initial_zoom(preview_widget)
+        opened_zoom = self._preferences.apply_initial_zoom(preview_widget)
         self._navigation.install_ctrl_wheel_zoom(preview, preview_widget)
         try:
             self._toolbar_builder.build(session, parent_widget)
@@ -101,11 +104,30 @@ class PrintPreviewController:
             session.refresh()
             PrintPreviewSession.focus(preview, preview_widget)
 
-        QTimer.singleShot(0, refresh_and_focus)
-        preview.exec()
-        self._preferences.save_zoom(preview_widget)
-        self._preferences.save_preview_defaults(self._printer, session.payload)
+        QTimer.singleShot(0, preview, refresh_and_focus)
+        try:
+            preview.exec()
+            self._remember_view_choices(preview_widget, opened_zoom, payload, session)
+        finally:
+            # Its parent is a long-lived screen, which would keep every preview.
+            preview.deleteLater()
         return session.print_outcome
+
+    def _remember_view_choices(
+        self,
+        preview_widget: QPrintPreviewWidget,
+        opened_zoom: PreviewZoomPreference,
+        opened_payload: PrintPreviewPayload,
+        session: PrintPreviewSession,
+    ) -> None:
+        """Save the zoom and Tunch column if they were changed in the preview."""
+        try:
+            self._preferences.save_changed_zoom(preview_widget, opened_zoom)
+            show_tunch = session.payload.show_tunch
+            if show_tunch != opened_payload.show_tunch:
+                self._preferences.remember_tunch_visibility(show_tunch)
+        except Exception as exc:
+            LOGGER.warning("Could not save the preview choices: %s", exc)
 
 
 __all__ = ["PrintPreviewController"]

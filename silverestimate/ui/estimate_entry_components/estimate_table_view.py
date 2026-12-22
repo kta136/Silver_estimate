@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any, Optional
 
-from PySide6.QtCore import QItemSelection, QModelIndex, Qt, QTimer, Signal
+from PySide6.QtCore import QModelIndex, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemDelegate,
@@ -35,12 +35,12 @@ class EstimateTableView(QTableView):
     row_deleted = Signal(int)  # row index
     cell_edited = Signal(int, int)  # row, column
     history_requested = Signal()
-    column_layout_reset_requested = Signal()
+    advance_requested = Signal()
+    reverse_requested = Signal()
 
     # Retained for existing signal wiring in EstimateEntryWidget.
     cellChanged = Signal(int, int)  # row, column
     cellClicked = Signal(int, int)  # row, column
-    itemSelectionChanged = Signal()  # no args
     currentCellChanged = Signal(
         int, int, int, int
     )  # currentRow, currentCol, prevRow, prevCol
@@ -75,7 +75,8 @@ class EstimateTableView(QTableView):
 
         horizontal_header = self.horizontalHeader()
         horizontal_header.setStretchLastSection(False)
-        horizontal_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        # Widths follow the contents, so there is nothing to drag or remember.
+        horizontal_header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         horizontal_header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft)
 
         vertical_header = self.verticalHeader()
@@ -109,7 +110,6 @@ class EstimateTableView(QTableView):
 
         selection_model = self.selectionModel()
         if selection_model:
-            selection_model.selectionChanged.connect(self._on_selection_changed)
             selection_model.currentChanged.connect(self._on_current_changed)
 
     def _setup_page_navigation_shortcuts(self) -> None:
@@ -146,9 +146,22 @@ class EstimateTableView(QTableView):
         if not target.isValid():
             return
 
+        # Focus first: the new cell opens as it becomes current and keeps it.
+        self.setFocus(Qt.FocusReason.ShortcutFocusReason)
         self.setCurrentIndex(target)
         self.scrollTo(target, QAbstractItemView.ScrollHint.PositionAtCenter)
-        self.setFocus(Qt.FocusReason.ShortcutFocusReason)
+
+    def keyPressEvent(self, event) -> None:
+        """Step through the cells that are typed into, not every column."""
+        key = event.key()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
+            self.advance_requested.emit()
+        elif key == Qt.Key.Key_Backtab:
+            self.reverse_requested.emit()
+        else:
+            super().keyPressEvent(event)
+            return
+        event.accept()
 
     def _on_data_changed_detailed(
         self, row: int, col: int, old_value: object, new_value: object
@@ -159,12 +172,6 @@ class EstimateTableView(QTableView):
     def _on_cell_clicked(self, index: QModelIndex) -> None:
         if index.isValid():
             self.cellClicked.emit(index.row(), index.column())
-
-    def _on_selection_changed(
-        self, selected: QItemSelection, deselected: QItemSelection
-    ) -> None:
-        del selected, deselected
-        self.itemSelectionChanged.emit()
 
     def _on_current_changed(self, current: QModelIndex, previous: QModelIndex) -> None:
         current_row = current.row() if current.isValid() else -1
@@ -191,13 +198,6 @@ class EstimateTableView(QTableView):
         history_action.triggered.connect(self.history_requested.emit)
         menu.addAction(history_action)
 
-        menu.addSeparator()
-
-        reset_action = QAction("Reset Column Layout", menu)
-        reset_action.setIcon(get_icon("reset_layout", widget=self))
-        reset_action.triggered.connect(self.column_layout_reset_requested.emit)
-        menu.addAction(reset_action)
-
         menu.exec(self.viewport().mapToGlobal(position))
 
     def _delete_current_row(self) -> None:
@@ -217,29 +217,39 @@ class EstimateTableView(QTableView):
         )
         return self.add_row(row_data)
 
+    def _active_editor(self) -> QWidget | None:
+        if self.state() != QAbstractItemView.State.EditingState:
+            return None
+        return self.indexWidget(self.currentIndex())
+
     def commit_active_editor(self) -> bool:
-        """Commit a focused cell before commands capture the entry model."""
-        editor = self.focusWidget()
-        if (
-            self.state() != QAbstractItemView.State.EditingState
-            or editor is None
-            or not self.isAncestorOf(editor)
-        ):
+        """Finish the open cell before a command reads or changes the rows.
+
+        Returns False, leaving the cell open, when its text is not yet a value.
+        """
+        editor = self._active_editor()
+        if editor is None:
             return True
-        while editor.parentWidget() is not self.viewport():
-            parent = editor.parentWidget()
-            if parent is None or parent is self:
-                return True
-            editor = parent
-        acceptable = getattr(editor, "hasAcceptableInput", None)
-        if callable(acceptable) and not acceptable():
+        can_commit = getattr(
+            self.itemDelegateForIndex(self.currentIndex()), "can_commit", None
+        )
+        if callable(can_commit) and not can_commit(editor):
             return False
         self.commitData(editor)
         self.closeEditor(editor, QAbstractItemDelegate.EndEditHint.NoHint)
         return True
 
     def delete_row(self, row_idx: int) -> bool:
-        return self._table_model.remove_row(row_idx)
+        editor = self._active_editor()
+        if editor is not None:
+            self.closeEditor(editor, QAbstractItemDelegate.EndEditHint.NoHint)
+        # Qt moves the current cell while the row is on its way out. No cell may
+        # open at that moment: Qt would keep a pointer to a deleted editor.
+        blocked = self.blockSignals(True)
+        try:
+            return self._table_model.remove_row(row_idx)
+        finally:
+            self.blockSignals(blocked)
 
     def clear_rows(self) -> None:
         self._table_model.clear_rows()
@@ -324,6 +334,9 @@ class EstimateTableView(QTableView):
     def set_row_wage_type(self, row: int, wage_type: str) -> bool:
         return bool(self._table_model.set_row_wage_type(row, wage_type))
 
+    def recalculate_row(self, row: int) -> None:
+        self._table_model.recalculate_row(row)
+
     def is_cell_editable(self, row: int, column: int) -> bool:
         if not (0 <= row < self._table_model.rowCount()):
             return False
@@ -369,4 +382,4 @@ class EstimateTableView(QTableView):
         if stretch:
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
         else:
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)

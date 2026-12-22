@@ -69,9 +69,10 @@ def paging_db(tmp_path):
         {"status_text": "Assigned"},
         {"voucher_term": "needle"},
         {"voucher_term": "02"},
+        {"weight_text": "1"},
         {"weight_text": "11"},
+        {"weight_text": "11.00"},
         {"voucher_term": "needle", "weight_text": "11", "status_text": "Issued"},
-        {"weight_text": "invalid"},
     ],
 )
 def test_history_pages_match_independent_filter_and_date_order(paging_db, filters):
@@ -91,7 +92,7 @@ def test_history_pages_match_independent_filter_and_date_order(paging_db, filter
         ):
             continue
         weight = filters.get("weight_text")
-        if weight and weight != "invalid" and row["weight"] != float(weight):
+        if weight and not f"{row['weight']:.2f}".startswith(weight):
             continue
         expected.append(dict(row))
     expected.sort(
@@ -174,6 +175,30 @@ def test_unfiltered_and_status_counts_do_not_join_display_tables(paging_db):
         repo.search_history_bars_page(status_text=status)
         counts = [sql for sql in traces if "COUNT(*)" in sql.upper()]
         assert len(counts) == 1 and "JOIN" not in counts[0].upper()
+
+
+def test_repeated_indexes_are_dropped_and_their_lookups_stay_indexed(paging_db):
+    db = paging_db
+    for name in schema.REPEATED_INDEXES:
+        db.conn.execute(f"CREATE INDEX {name} ON items(name)")
+    db.conn.commit()
+    schema.run_schema_setup(db)
+    present = {
+        row[0]
+        for row in db.conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
+    }
+    assert not present & set(schema.REPEATED_INDEXES)
+    for query in (
+        "SELECT * FROM items WHERE code = 'A'",
+        "SELECT * FROM estimates WHERE voucher_no = '1'",
+        "SELECT MAX(voucher_no_int) FROM estimates",
+        "SELECT * FROM estimate_items WHERE voucher_no = '1'",
+        "SELECT * FROM silver_bars WHERE estimate_voucher_no = '1'",
+        "SELECT * FROM silver_bars WHERE status = 'Issued'",
+        "SELECT * FROM silver_bar_lists WHERE list_identifier = 'L'",
+    ):
+        [step] = db.conn.execute(f"EXPLAIN QUERY PLAN {query}")
+        assert step[3].startswith("SEARCH"), query
 
 
 def test_missing_order_indexes_are_recreated_without_changing_records(paging_db):

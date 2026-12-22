@@ -66,24 +66,6 @@ QLabel#EstimateModeBadge[modeState="silver_bar"] {
     border-color: __WARNING_BORDER__;
 }
 
-QLabel#EstimateStatusLabel {
-    color: __TEXT_MUTED__;
-    padding: 1px 0px;
-
-}
-
-QLabel#EstimateStatusLabel[statusLevel="info"] {
-    color: __INFO_TEXT__;
-}
-
-QLabel#EstimateStatusLabel[statusLevel="warning"] {
-    color: #b45309;
-}
-
-QLabel#EstimateStatusLabel[statusLevel="error"] {
-    color: __DANGER_TEXT__;
-}
-
 QWidget#EstimateEntryRoot QLineEdit,
 QWidget#EstimateEntryRoot QDateEdit,
 QWidget#EstimateEntryRoot QDoubleSpinBox {

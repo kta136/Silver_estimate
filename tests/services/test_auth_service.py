@@ -324,6 +324,10 @@ def test_perform_data_wipe_removes_files(tmp_path, monkeypatch, settings_stub):
     _MessageBoxStub.reset()
     db_file = tmp_path / "estimation.db"
     db_file.write_text("encrypted")
+    # A restore that was cut short leaves a copy of the data in its folder.
+    unfinished = tmp_path / ".silverestimate-restore-abc"
+    unfinished.mkdir()
+    (unfinished / "replaced.sqlcipher").write_text("encrypted")
 
     settings_stub()
     credential_store.set_password_hash("main", "hash")
@@ -338,6 +342,7 @@ def test_perform_data_wipe_removes_files(tmp_path, monkeypatch, settings_stub):
 
     assert result is True
     assert not db_file.exists()
+    assert not unfinished.exists()
     assert credential_store.get_password_hash("main") is None
     assert credential_store.get_password_hash("backup") is None
     assert credential_store.get_device_binding_secret() is None

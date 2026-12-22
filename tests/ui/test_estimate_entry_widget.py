@@ -44,7 +44,6 @@ def _set_row(widget, row, item):
     table.set_cell_text(row, COL_PURITY, str(item["purity"]))
     table.set_cell_text(row, COL_WAGE_RATE, str(item["wage_rate"]))
     table.set_cell_text(row, COL_PIECES, str(item["pieces"]))
-    widget.current_row = row
     net = max(0.0, float(item["gross"]) - float(item["poly"]))
     fine = net * (float(item["purity"]) / 100.0)
     wage = net * float(item["wage_rate"])
@@ -737,35 +736,22 @@ def test_column_width_auto_fits_content_expand_and_shrink(
     col = COL_ITEM_NAME
 
     table.set_cell_text(0, col, "A")
-    widget.layout_controller._schedule_columns_autofit([col], delay_ms=0, force=True)
-    widget.layout_controller._apply_pending_column_autofit()
+    widget.layout_controller.fit_columns()
     base_width = table.columnWidth(col)
 
     table.set_cell_text(0, col, "Very Long Item Name For Dynamic Width Testing 12345")
-    widget.layout_controller._schedule_columns_autofit([col], delay_ms=0, force=True)
-    widget.layout_controller._apply_pending_column_autofit()
+    widget.layout_controller.fit_columns()
     expanded_width = table.columnWidth(col)
 
     table.set_cell_text(0, col, "AB")
-    widget.layout_controller._schedule_columns_autofit([col], delay_ms=0, force=True)
-    widget.layout_controller._apply_pending_column_autofit()
+    widget.layout_controller.fit_columns()
     shrink_width = table.columnWidth(col)
 
     assert expanded_width > base_width
     assert shrink_width < expanded_width
 
 
-def test_column_autofit_defaults_to_explicit_mode(
-    make_estimate_widget, qt_app, fake_db, settings_stub
-):
-    widget = make_estimate_widget(fake_db)
-    col = COL_ITEM_NAME
-    widget._pending_autofit_columns.clear()
-    widget.layout_controller._schedule_columns_autofit([col], delay_ms=0)
-    assert col not in widget._pending_autofit_columns
-
-
-def test_non_autofit_uses_native_stretch_for_item_name(
+def test_columns_uses_native_stretch_for_item_name(
     make_estimate_widget, qt_app, fake_db, settings_stub
 ):
     widget = make_estimate_widget(fake_db)
@@ -775,10 +761,10 @@ def test_non_autofit_uses_native_stretch_for_item_name(
     widget.layout_controller._auto_stretch_item_name()
     header = widget.item_table.horizontalHeader()
     assert header.sectionResizeMode(COL_ITEM_NAME) == QHeaderView.ResizeMode.Stretch
-    assert header.sectionResizeMode(COL_CODE) == QHeaderView.ResizeMode.Interactive
+    assert header.sectionResizeMode(COL_CODE) == QHeaderView.ResizeMode.Fixed
 
 
-def test_non_autofit_prioritizes_item_weights_over_wage_and_pieces(
+def test_columns_prioritizes_item_weights_over_wage_and_pieces(
     make_estimate_widget, qt_app, fake_db, settings_stub
 ):
     widget = make_estimate_widget(fake_db)
@@ -788,50 +774,7 @@ def test_non_autofit_prioritizes_item_weights_over_wage_and_pieces(
     assert table.columnWidth(COL_WAGE_AMT) < table.columnWidth(COL_FINE_WT)
 
 
-def test_non_autofit_persists_fixed_column_widths_only(
-    make_estimate_widget, qt_app, fake_db, settings_stub
-):
-    widget = make_estimate_widget(fake_db)
-    widget.item_table.setColumnWidth(COL_CODE, 137)
-    widget.layout_controller._save_column_widths_setting()
-    saved = widget.layout_controller._settings().value(
-        "ui/estimate_table_column_widths", type=str
-    )
-    assert saved is not None
-    tokens = [int(token) for token in saved.split(",")]
-    assert tokens[COL_CODE] == 137
-    assert tokens[COL_ITEM_NAME] == -1
-
-    widget_reloaded = make_estimate_widget(fake_db)
-    name_minimum = widget_reloaded.layout_controller._column_width_limits()[
-        COL_ITEM_NAME
-    ][0]
-    assert widget_reloaded.item_table.columnWidth(COL_ITEM_NAME) >= name_minimum
-    assert widget_reloaded.item_table.columnWidth(COL_CODE) == 137
-
-
-def test_non_autofit_clamps_restored_widths_to_column_limits(
-    make_estimate_widget, qt_app, fake_db, settings_stub
-):
-    saved_widths = ["-1"] * 11
-    saved_widths[COL_WAGE_RATE] = "500"
-    saved_widths[COL_PIECES] = "500"
-    saved_widths[COL_NET_WT] = "10"
-    saved_widths[COL_FINE_WT] = "10"
-    settings = settings_stub("SilverEstimate", "SilverEstimateApp")
-    settings.setValue("meta/settings_schema_version", 2)
-    settings.setValue("ui/estimate_table_column_widths", ",".join(saved_widths))
-
-    widget = make_estimate_widget(fake_db)
-    table = widget.item_table
-    limits = widget.layout_controller._column_width_limits()
-    assert table.columnWidth(COL_WAGE_RATE) == limits[COL_WAGE_RATE][1]
-    assert table.columnWidth(COL_PIECES) == limits[COL_PIECES][1]
-    assert table.columnWidth(COL_NET_WT) == limits[COL_NET_WT][0]
-    assert table.columnWidth(COL_FINE_WT) == limits[COL_FINE_WT][0]
-
-
-def test_non_autofit_expands_fixed_column_when_edit_content_grows(
+def test_columns_expands_fixed_column_when_edit_content_grows(
     make_estimate_widget, qt_app, fake_db
 ):
     widget = make_estimate_widget(fake_db)
@@ -878,10 +821,8 @@ def test_numeric_helpers_read_raw_values_when_display_is_grouped(
 
     assert table.get_cell_text(0, COL_GROSS) == "12,34,567.50"
     assert table.get_cell_text(0, COL_PIECES) == "1,23,456"
-    assert widget.table_controller._get_cell_float(0, COL_GROSS) == pytest.approx(
-        1234567.5
-    )
-    assert widget.table_controller._get_cell_int(0, COL_PIECES) == 123456
+    assert table.get_cell_edit_text(0, COL_GROSS) == "1234567.5"
+    assert table.get_cell_edit_text(0, COL_PIECES) == "123456"
 
 
 def test_table_edit_pipeline_invokes_handle_cell_changed_once(
@@ -924,9 +865,6 @@ def test_calculate_wage_uses_row_wage_type_without_repository_lookup(
     table.set_cell_text(0, COL_PURITY, "90")
     table.set_cell_text(0, COL_WAGE_RATE, "5")
     table.set_cell_text(0, COL_PIECES, "3")
-
-    widget.current_row = 0
-    widget.totals_controller.calculate_net_weight()
 
     assert float(table.get_cell_text(0, COL_WAGE_AMT)) == pytest.approx(15.0)
     assert repo_calls == []

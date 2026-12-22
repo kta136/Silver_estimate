@@ -1,5 +1,77 @@
 # Changelog
 
+## [4.11] - 2026-12-22
+
+### Changed
+
+- Restore replaces the data at once, in one step, and then closes the app.
+  Before, it waited for the next start and could fail there without a word. A
+  crash or power cut during a restore leaves either the old data or the
+  restored data. The replaced data is kept, encrypted, beside the database
+  until the next restore. A restore that was still waiting for a restart in
+  4.10 is not applied by this version; restore the backup again.
+- Changing the number of an opened estimate moves that estimate and its silver
+  bars to the new number, after a confirmation. Before, it made a second
+  estimate and counted the bars twice.
+- A silver bar that was only added to a list and taken out again can be
+  corrected or deleted. Only bars in a list, or ever issued, stay locked.
+- The estimate table always fits its columns to the numbers. The part that
+  meant to remember dragged widths, and "Reset Column Layout", are removed:
+  the widths were overwritten every time.
+- Remove the live-rate setting "Keep it up to date automatically", which did
+  nothing after a restart. The rate stays up to date while it is shown.
+- Deleted list numbers are not used again, also when the bars are deleted too.
+- A comma can no longer be typed in the estimate table's number cells. Numbers
+  are still shown with commas.
+- Change Password requires at least 8 characters, as the first setup does.
+
+### Fixed
+
+- Never erase the data because a password change was left unfinished. A failed
+  clean-up of temporary passwords could lead to a wipe at the next sign-in.
+- A new estimate can no longer replace a saved one with the same number. Save
+  stops and offers the next free number.
+- Moving around the estimate table with Enter, Tab, the arrows and the mouse is
+  rebuilt. A typed value is always stored with its amounts worked out, also when
+  Return or Bar mode is switched with a cell still open. Escape in the table no
+  longer asks to close the app.
+- "Decide Later" for a recovered estimate keeps it; the next save could delete it.
+  If the saved estimate has changed since, the recovered copy opens as a new
+  estimate, so it cannot replace anything.
+- Visiting an old weight with three decimals no longer rounds it, and a cleared
+  weight becomes zero however the cell is left.
+- After a password change that Windows could not finish storing, the app asks you
+  to sign in again before another change. A second try could lock you out.
+- An estimate with a line that cannot be read is not opened, and Print Preview
+  refuses rows with errors. Before, those lines were left out without notice.
+- A silver bar's fine weight follows its corrected estimate line.
+- Enter in Estimate History searches, or opens the selected estimate. All Dates
+  includes estimates dated ahead. Item search and bar history find everything
+  that matches.
+- The optimal list finds a fitting combination whenever one exists, or says when
+  there were too many to check.
+- Printing no longer switches to another printer when the saved one is missing,
+  and closing a preview or applying Settings no longer changes print settings
+  you did not touch. Bar lists and estimates share the same print font, and a
+  report that does not fit the page says why instead of printing a blank sheet.
+- An unexpected error is written to the log and shown in a message. Before, the
+  action stopped halfway and nothing said so.
+- If the check for unsaved work fails while closing, the app asks before it
+  closes.
+- "Live rate updated" appears only when a new rate arrived. A failed refresh says
+  the last rate is still shown, and being offline no longer fills the log.
+- Problems on the estimate screen show as a brief message. The line meant for
+  them was never visible.
+- Delete Old Logs and Open Logs Folder use the folder the app writes to.
+- Closing the app can no longer hide another program's console window.
+
+### Dependencies and tooling
+
+- Drop seven database indexes that repeated others; existing databases lose them
+  when they are next opened. Saving is faster and the file smaller.
+- The log records backups, restores, prints and password changes.
+- The full start-up smoke tests run on every push and pull request.
+
 ## [4.10] - 2026-10-12
 
 ### Changed

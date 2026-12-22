@@ -56,6 +56,7 @@ def run_schema_setup(db: "DatabaseManager") -> None:
             _create_current_schema(db)
             _create_draft_schema(db)
             _stage_schema_version(db, CURRENT_SCHEMA_VERSION)
+        _ensure_added_tables(db)
         _ensure_indexes(db)
         _validate_schema(db)
 
@@ -180,9 +181,56 @@ def _create_draft_schema(db: "DatabaseManager") -> None:
     """)
 
 
+def _ensure_added_tables(db: "DatabaseManager") -> None:
+    """Create the tables that came after this schema version.
+
+    ``kept_drafts`` holds recovery copies the user chose to decide about later.
+    ``bar_list_numbers`` remembers the last list number given out each day.
+
+    An added table needs no new schema version: nothing else refers to it, and a
+    database or backup without it gains it the next time it opens.
+    """
+    assert db.cursor is not None
+    db.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS kept_drafts (
+            token TEXT PRIMARY KEY,
+            voucher_no TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            updated_utc TEXT NOT NULL
+        )
+    """)
+    db.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS bar_list_numbers (
+            day TEXT PRIMARY KEY,
+            last_number INTEGER NOT NULL
+        )
+    """)
+    # Lists made before this table existed count too: L-YYYYMMDD-NNN.
+    db.cursor.execute("""
+        INSERT INTO bar_list_numbers (day, last_number)
+        SELECT substr(list_identifier, 3, 8), MAX(CAST(substr(list_identifier, 12) AS INTEGER))
+        FROM silver_bar_lists WHERE list_identifier GLOB 'L-[0-9]*-[0-9]*'
+        GROUP BY 1
+        ON CONFLICT(day) DO UPDATE SET last_number = MAX(last_number, excluded.last_number)
+    """)
+
+
 def _stage_schema_version(db: "DatabaseManager", version: int) -> None:
     if db._update_schema_version(version) is not True:
         raise sqlite3.OperationalError(f"Failed to stage schema version {version}.")
+
+
+# Dropped from existing databases: each repeats a primary key, a unique column or the
+# start of a longer index, so it only made every save slower and the file larger.
+REPEATED_INDEXES = (
+    "idx_items_code",
+    "idx_estimates_voucher",
+    "idx_estimates_voucher_no_int",
+    "idx_estimate_items_voucher",
+    "idx_sbars_voucher",
+    "idx_sbars_status",
+    "idx_sbar_lists_identifier",
+)
 
 
 def _ensure_indexes(db: "DatabaseManager") -> None:
@@ -192,7 +240,6 @@ def _ensure_indexes(db: "DatabaseManager") -> None:
     assert logger is not None
 
     mandatory_indexes = {
-        "idx_items_code": "CREATE INDEX IF NOT EXISTS idx_items_code ON items(code)",
         "idx_items_code_nocase": (
             "CREATE INDEX IF NOT EXISTS idx_items_code_nocase "
             "ON items(code COLLATE NOCASE)"
@@ -201,23 +248,12 @@ def _ensure_indexes(db: "DatabaseManager") -> None:
             "CREATE INDEX IF NOT EXISTS idx_items_name_nocase "
             "ON items(name COLLATE NOCASE)"
         ),
-        "idx_estimates_voucher": (
-            "CREATE INDEX IF NOT EXISTS idx_estimates_voucher ON estimates(voucher_no)"
-        ),
         "idx_estimates_date": (
             "CREATE INDEX IF NOT EXISTS idx_estimates_date ON estimates(date)"
-        ),
-        "idx_estimates_voucher_no_int": (
-            "CREATE INDEX IF NOT EXISTS idx_estimates_voucher_no_int "
-            "ON estimates(voucher_no_int DESC)"
         ),
         "idx_estimates_history_keyset": (
             "CREATE INDEX IF NOT EXISTS idx_estimates_history_keyset "
             "ON estimates(voucher_no_int DESC, voucher_no DESC)"
-        ),
-        "idx_estimate_items_voucher": (
-            "CREATE INDEX IF NOT EXISTS idx_estimate_items_voucher "
-            "ON estimate_items(voucher_no)"
         ),
         "idx_estimate_items_code": (
             "CREATE INDEX IF NOT EXISTS idx_estimate_items_code "
@@ -227,15 +263,8 @@ def _ensure_indexes(db: "DatabaseManager") -> None:
             "CREATE INDEX IF NOT EXISTS idx_estimate_items_voucher_line_key "
             "ON estimate_items(voucher_no, line_key)"
         ),
-        "idx_sbars_voucher": (
-            "CREATE INDEX IF NOT EXISTS idx_sbars_voucher "
-            "ON silver_bars(estimate_voucher_no)"
-        ),
         "idx_sbars_list": (
             "CREATE INDEX IF NOT EXISTS idx_sbars_list ON silver_bars(list_id)"
-        ),
-        "idx_sbars_status": (
-            "CREATE INDEX IF NOT EXISTS idx_sbars_status ON silver_bars(status)"
         ),
         "idx_sbars_status_list_date_id": (
             "CREATE INDEX IF NOT EXISTS idx_sbars_status_list_date_id "
@@ -256,10 +285,6 @@ def _ensure_indexes(db: "DatabaseManager") -> None:
             "CREATE INDEX IF NOT EXISTS idx_bar_transfers_bar "
             "ON bar_transfers(silver_bar_id)"
         ),
-        "idx_sbar_lists_identifier": (
-            "CREATE INDEX IF NOT EXISTS idx_sbar_lists_identifier "
-            "ON silver_bar_lists(list_identifier)"
-        ),
     }
     mandatory_indexes.update(
         {
@@ -269,6 +294,8 @@ def _ensure_indexes(db: "DatabaseManager") -> None:
             "idx_sbars_available_order": "CREATE INDEX IF NOT EXISTS idx_sbars_available_order ON silver_bars(status, list_id, COALESCE(date_added, '') DESC, bar_id DESC)",
         }
     )
+    for name in REPEATED_INDEXES:
+        cursor.execute(f"DROP INDEX IF EXISTS {name}")
     failures: list[str] = []
     for position, (name, statement) in enumerate(mandatory_indexes.items()):
         savepoint = f"schema_index_{position}"

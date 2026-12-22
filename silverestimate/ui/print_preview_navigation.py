@@ -173,6 +173,7 @@ class PrintPreviewNavigationController:
         timer.setInterval(150)
         timer.timeout.connect(lambda: sync_zoom() if not spin.hasFocus() else None)
         timer.start()
+        preview.finished.connect(timer.stop)
         return spin
 
     def add_page_navigation(

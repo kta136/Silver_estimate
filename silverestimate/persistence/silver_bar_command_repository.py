@@ -35,6 +35,7 @@ class SilverBarCommandRepository(SilverBarRepositoryBase):
             conn.commit()
             return RepositoryResult.success(value)
         except ValueError as exc:
+            self._logger.warning("Silver-bar list change refused: %s", exc)
             return RepositoryResult.failed(RepositoryFailureKind.CONFLICT, str(exc))
         except Exception as exc:
             self._logger.exception("Silver-bar list update failed")
@@ -73,6 +74,24 @@ class SilverBarCommandRepository(SilverBarRepositoryBase):
             ),
         )
 
+    @staticmethod
+    def _next_list_identifier(conn: Any) -> str:
+        """Number the day's lists in order, never giving a number out twice.
+
+        The last number is remembered apart from the lists, so one that was once
+        shown or printed is not used again after its list is deleted.
+        """
+        day = f"{datetime.now():%Y%m%d}"
+        conn.execute(
+            "INSERT INTO bar_list_numbers (day, last_number) VALUES (?, 1) "
+            "ON CONFLICT(day) DO UPDATE SET last_number = last_number + 1",
+            (day,),
+        )
+        number = conn.execute(
+            "SELECT last_number FROM bar_list_numbers WHERE day = ?", (day,)
+        ).fetchone()[0]
+        return f"L-{day}-{number:03d}"
+
     def add_bars_to_list(
         self, bar_ids: Iterable[int], list_id: int | None = None, note: str = ""
     ) -> RepositoryResult[BarListSnapshot]:
@@ -100,17 +119,7 @@ class SilverBarCommandRepository(SilverBarRepositoryBase):
                     if decimal_value(row[field]) < 0:
                         raise ValueError(f"Bar {bar_id} has an invalid {field}.")
             if target is None:
-                day = datetime.now().strftime("%Y%m%d")
-                identifiers = conn.execute(
-                    "SELECT list_identifier FROM silver_bar_lists WHERE list_identifier LIKE ?",
-                    (f"L-{day}-%",),
-                ).fetchall()
-                sequences = [
-                    int(row[0].rsplit("-", 1)[-1])
-                    for row in identifiers
-                    if row[0].rsplit("-", 1)[-1].isdigit()
-                ]
-                identifier = f"L-{day}-{max(sequences, default=0) + 1:03d}"
+                identifier = self._next_list_identifier(conn)
                 result = conn.execute(
                     "INSERT INTO silver_bar_lists (list_identifier,creation_date,list_note) VALUES (?,?,?)",
                     (identifier, datetime.now().isoformat(" "), note),
@@ -206,7 +215,7 @@ class SilverBarCommandRepository(SilverBarRepositoryBase):
 
         return self._workspace_write(issue)
 
-    def reactivate_issued_list(self, list_id: int) -> RepositoryResult[BarListSnapshot]:
+    def reactivate_list(self, list_id: int) -> RepositoryResult[BarListSnapshot]:
         def reactivate(conn: Any) -> BarListSnapshot:
             snapshot = read_list_snapshot(conn, list_id)
             if not snapshot.issued or any(
@@ -231,9 +240,6 @@ class SilverBarCommandRepository(SilverBarRepositoryBase):
             return read_list_snapshot(conn, list_id)
 
         return self._workspace_write(reactivate)
-
-    def reactivate_list(self, list_id: int) -> bool:
-        return self.reactivate_issued_list(list_id).succeeded
 
     def delete_bars_for_estimate(self, voucher_no: str) -> Tuple[int, set[Any]]:
         cursor = self._cursor

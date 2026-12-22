@@ -18,9 +18,13 @@ from .shared_screen_theme import build_management_screen_stylesheet
 from .themed_controls import ThemedDoubleSpinBox, ThemedFontComboBox
 from .window_sizing import resize_to_available_screen
 
+MIN_PRINT_FONT_SIZE = 5.0
+# Larger type leaves no room for the table: around 30 pt an A5 page fits nothing.
+MAX_PRINT_FONT_SIZE = 20.0
+
 
 class CustomFontDialog(QDialog):
-    """A custom dialog for selecting font properties with decimal sizes and min size 5."""
+    """Choose the print font's family, size (in tenths of a point) and weight."""
 
     fontSelected = Signal(QFont)
 
@@ -78,17 +82,12 @@ class CustomFontDialog(QDialog):
 
         self.size_spinbox = ThemedDoubleSpinBox(self)
         self.size_spinbox.setObjectName("CustomFontSizeSpin")
-        self.size_spinbox.setRange(5.0, 100.0)  # Minimum size 5.0
+        self.size_spinbox.setRange(MIN_PRINT_FONT_SIZE, MAX_PRINT_FONT_SIZE)
         self.size_spinbox.setSingleStep(0.5)
         self.size_spinbox.setDecimals(1)  # Allow one decimal place
         self.size_spinbox.setMinimumWidth(110)
         self.size_spinbox.setMaximumWidth(130)
-        # Set initial value carefully, QFont.pointSizeF() might be needed if available
-        # QFont.pointSize() returns int, so use that for initial setting if pointSizeF isn't reliable
-        initial_size = initial_font.pointSizeF()
-        if initial_size < 5:
-            initial_size = 5.0
-        self.size_spinbox.setValue(float(initial_size))  # Use float for QDoubleSpinBox
+        self.size_spinbox.setValue(initial_font.pointSizeF())
 
         self.bold_checkbox = QCheckBox("Bold", self)
         self.bold_checkbox.setObjectName("CustomFontBoldCheckbox")

@@ -26,7 +26,6 @@ def test_initial_state(toolbar):
     assert toolbar.mode_index() == 0
     assert toolbar.mode_buttons.checkedButton().text() == "Regular"
     assert toolbar.mode_indicator_label.property("modeState") == "regular"
-    assert toolbar.status_message_label.text() == ""
 
 
 def test_show_unsaved_badge(toolbar):

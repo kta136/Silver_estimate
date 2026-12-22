@@ -12,6 +12,7 @@ from typing import Callable
 from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import QFileDialog, QMessageBox, QWidget
 
+from .modern_print_primitives import PrintLayoutError
 from .print_page_settings import (
     copy_printer_page_layout,
     validate_quick_print_printer,
@@ -95,6 +96,7 @@ class PrintOutputService:
                 raise RuntimeError("PDF export produced an empty file.")
             os.replace(temp_path, target_path)
             temp_path = ""
+            LOGGER.info("PDF saved: %s", target_path)
             return PrintOutputOutcome(
                 PrintOutputStatus.SUCCESS,
                 message=f"PDF saved to:\n{target_path}",
@@ -136,6 +138,7 @@ class PrintOutputService:
                     PrintOutputStatus.FAILED,
                     message="The printer reported an error. Check the printer and try again.",
                 )
+            LOGGER.info("Printed %s on %s", payload.title, self._printer.printerName())
             return PrintOutputOutcome(PrintOutputStatus.SUCCESS)
         except Exception as exc:
             LOGGER.warning("Quick print failed: %s", exc, exc_info=True)
@@ -208,7 +211,14 @@ class PrintPreviewOutputController:
         return outcome
 
 
+def layout_refusal_message(exc: PrintLayoutError) -> str:
+    """Say why a report does not fit the page and what helps."""
+    return f"{exc}\n\nChoose a smaller print font, smaller margins or larger paper."
+
+
 def friendly_export_error_message(file_path: str, exc: Exception) -> str:
+    if isinstance(exc, PrintLayoutError):
+        return layout_refusal_message(exc)
     lower = str(exc or "").strip().lower()
     hint = "Choose a different location and try again."
     if isinstance(exc, PermissionError) or any(
@@ -228,6 +238,8 @@ def friendly_export_error_message(file_path: str, exc: Exception) -> str:
 
 
 def friendly_print_error_message(exc: Exception) -> str:
+    if isinstance(exc, PrintLayoutError):
+        return layout_refusal_message(exc)
     lower = str(exc or "").strip().lower()
     hint = "Check that the selected printer is available, then try again."
     if any(token in lower for token in ("not found", "invalid printer")):
@@ -244,4 +256,5 @@ __all__ = [
     "PrintPreviewOutputController",
     "friendly_export_error_message",
     "friendly_print_error_message",
+    "layout_refusal_message",
 ]

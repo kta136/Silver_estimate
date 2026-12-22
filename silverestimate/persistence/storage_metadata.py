@@ -78,15 +78,6 @@ class RekeyJournal:
     retained_path: str
 
 
-@dataclass(frozen=True)
-class RestoreJournal:
-    version: int
-    phase: str
-    staged_path: str
-    staged_sha256: str
-    retained_path: str
-
-
 def sha256_file(path: str | Path) -> str:
     digest = hashlib.sha256()
     with Path(path).open("rb") as stream:
@@ -97,7 +88,7 @@ def sha256_file(path: str | Path) -> str:
 
 def write_journal(
     path: str | Path,
-    journal: RekeyJournal | RestoreJournal,
+    journal: RekeyJournal,
 ) -> None:
     atomic_write_json(path, asdict(journal))
 
@@ -108,7 +99,6 @@ __all__ = [
     "KDF_PARALLELISM",
     "KDF_TIME_COST",
     "RekeyJournal",
-    "RestoreJournal",
     "StorageMetadataError",
     "atomic_write_json",
     "read_json",

@@ -386,7 +386,7 @@ def test_queued_preview_cannot_open_after_history_closes(
 
         dialog._start_print_preview_build(print_manager=manager, build_preview=build)
         runner = dialog._preview_builder._runner
-        runner.result.connect(
+        runner._finished.connect(
             lambda *args: queued.set(), Qt.ConnectionType.DirectConnection
         )
         release.set()

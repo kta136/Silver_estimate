@@ -48,6 +48,9 @@ class FakeRepository:
         regular_items: Iterable[Dict],
         return_items: Iterable[Dict],
         totals: Dict,
+        *,
+        original_voucher_no: Optional[str] = None,
+        draft_token: Optional[str] = None,
     ) -> EstimateSaveResult:
         self.save_calls.append(
             {
@@ -57,6 +60,8 @@ class FakeRepository:
                 "regular": list(regular_items),
                 "returns": list(return_items),
                 "totals": totals,
+                "original": original_voucher_no,
+                "draft": draft_token,
             }
         )
         return self.save_result
@@ -75,7 +80,6 @@ class FakeView:
         self.loaded_estimate: Optional[LoadedEstimate] = None
         self.history_called = False
         self.populate_row_calls: List[Dict] = []
-        self.focus_calls: List[int] = []
         self.prompt_return: Optional[Dict] = None
 
     def set_voucher_number(self, voucher_no: str) -> None:
@@ -91,9 +95,6 @@ class FakeView:
 
     def prompt_item_selection(self, code: str) -> Optional[Dict]:
         return self.prompt_return
-
-    def focus_after_item_lookup(self, row_index: int) -> None:
-        self.focus_calls.append(row_index)
 
     def open_history_dialog(self) -> Optional[str]:
         self.history_called = True
@@ -219,7 +220,7 @@ def test_open_history_not_found(presenter_fixtures):
 
     presenter.open_history()
 
-    assert view.status_messages[-1] == "Estimate MISSING not found."
+    assert view.status_messages[-1] == "Estimate MISSING no longer exists."
 
 
 def test_open_history_apply_failure(presenter_fixtures):
@@ -230,7 +231,7 @@ def test_open_history_apply_failure(presenter_fixtures):
 
     presenter.open_history()
 
-    assert view.status_messages[-1] == "Estimate V200 could not be loaded."
+    assert view.status_messages[-1] == "Estimate V200 could not be opened."
 
 
 def test_handle_item_code_prompts_selection_when_code_missing(presenter_fixtures):
@@ -249,7 +250,6 @@ def test_handle_item_code_prompts_selection_when_code_missing(presenter_fixtures
     assert ok is True
     assert view.populate_row_calls[-1]["row"] == 2
     assert view.populate_row_calls[-1]["item"]["code"] == "ALT1"
-    assert view.focus_calls[-1] == 2
     assert view.status_messages[-1] == "Item 'ALT1' selected."
 
 
@@ -386,3 +386,16 @@ def test_load_estimate_uses_batched_fallback_for_missing_wage_type(
 
 def _Make_sample_payload() -> SavePayload:
     return _make_sample_payload()
+
+
+@pytest.mark.parametrize("field", ["gross", "pieces", "id"])
+def test_an_estimate_with_an_unreadable_line_is_not_opened(presenter_fixtures, field):
+    """Opening it without that line would delete the line at the next save."""
+    presenter, _view, repo = presenter_fixtures
+    good = {"id": 1, "item_code": "REG", "gross": 10.0, "pieces": 1}
+    repo.get_estimate_by_voucher = lambda _number: {
+        "header": {"voucher_no": "5"},
+        "items": [good, {**good, "id": 2, field: "damaged"}],
+    }
+    with pytest.raises(ValueError, match="Line 2 could not be read"):
+        presenter.load_estimate("5")

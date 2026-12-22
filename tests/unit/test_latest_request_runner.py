@@ -1,7 +1,7 @@
 import threading
 
 import pytest
-from PySide6.QtCore import QThread
+from PySide6.QtCore import Qt, QThread
 from PySide6.QtWidgets import QApplication
 from shiboken6 import delete
 
@@ -104,3 +104,54 @@ def test_a_deleted_runner_that_was_never_shut_down_still_reports_the_error():
             runner._emit("result", 1, "value")
     finally:
         runner._shutdown = True
+
+
+def test_a_result_already_queued_is_dropped_once_the_request_is_replaced(qtbot):
+    release = threading.Event()
+
+    def work(value, _cancel_event):
+        if value == "new":
+            release.wait(5)
+        return value
+
+    runner = LatestRequestRunner(work, name="test-queued-result")
+    queued = threading.Event()
+    received = []
+    runner._finished.connect(
+        lambda *_args: queued.set(), Qt.ConnectionType.DirectConnection
+    )
+    runner.result.connect(lambda _generation, value: received.append(value))
+    runner.settled.connect(lambda generation: received.append(generation))
+    try:
+        runner.submit("old")
+        # Finished in the worker, waiting for the UI thread, which is busy here.
+        assert queued.wait(2)
+        latest = runner.submit("new")
+        QApplication.processEvents()
+        assert received == []
+
+        release.set()
+        qtbot.waitUntil(lambda: received == ["new", latest])
+    finally:
+        release.set()
+        assert runner.shutdown()
+        runner.deleteLater()
+
+
+def test_a_result_already_queued_is_dropped_once_the_request_is_cancelled():
+    runner = LatestRequestRunner(lambda value, _event: value, name="test-cancelled")
+    queued = threading.Event()
+    received = []
+    runner._finished.connect(
+        lambda *_args: queued.set(), Qt.ConnectionType.DirectConnection
+    )
+    runner.result.connect(lambda _generation, value: received.append(value))
+    try:
+        runner.submit("old")
+        assert queued.wait(2)
+        runner.cancel()
+        QApplication.processEvents()
+        assert received == []
+    finally:
+        assert runner.shutdown()
+        runner.deleteLater()

@@ -82,5 +82,6 @@ def save_report_estimate(db, voucher, date, regular, returns=()):
         sales,
         list(returns) + bars,
         estimate_totals(last_balance_silver=999, last_balance_amount=888),
+        original_voucher_no=voucher if db.estimate_exists(voucher) else None,
     )
     assert result.success, result.error_detail

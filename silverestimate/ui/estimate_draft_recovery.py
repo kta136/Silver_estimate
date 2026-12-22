@@ -165,6 +165,11 @@ class EstimateDraftRecovery:
         )
         self.status = "Ready"
 
+    @property
+    def token(self) -> str | None:
+        """Identity of this entry's own recovery copy, once one is written."""
+        return self._token
+
     def bind_changes(self) -> None:
         model = self.host.item_table.get_model()
         for signal in (
@@ -242,6 +247,11 @@ class EstimateDraftRecovery:
             "return_mode": self.host.return_mode,
             "silver_bar_mode": self.host.silver_bar_mode,
             "estimate_loaded": self.host._estimate_loaded,
+            "saved_mark": (
+                self.repository.saved_mark(self.host.open_voucher_no)
+                if self.host.open_voucher_no
+                else None
+            ),
             "rows": [
                 dict(
                     {name: getattr(row, name) for name in ROW_FIELDS},
@@ -258,17 +268,21 @@ class EstimateDraftRecovery:
     def flush(self) -> bool:
         if (
             not self._started
-            or self._waiting is not None
             or self.host.initializing
             or QApplication.activeModalWidget() is not None
-            or not self._has_edit()
-            or (
-                self._discarded_revision == self._revision
-                and self._editor() == self._discarded_editor
-            )
+        ):
+            return False
+        if not self._has_edit():
+            self.drop_abandoned_copy()
+            return False
+        if (
+            self._discarded_revision == self._revision
+            and self._editor() == self._discarded_editor
         ):
             return False
         try:
+            if self._waiting is not None and not self._set_aside(self._waiting):
+                return False
             editor = self._editor()
             if (
                 self._last_payload is not None
@@ -314,6 +328,18 @@ class EstimateDraftRecovery:
             self._waiting = None
         self._set_status("Ready" if self._waiting is None else "Available")
 
+    def drop_abandoned_copy(self) -> None:
+        """Remove the copy of an edit that was undone, such as with Escape."""
+        if self._token is not None and not self._has_edit():
+            self.discard_current()
+
+    def _set_aside(self, record: DraftRecord) -> bool:
+        """Keep a copy for later, so what is typed now has its own."""
+        if not self.repository.keep(record.token):
+            return False
+        self._waiting = None
+        return True
+
     def discard_current(self) -> bool:
         if self._token is None:
             return True
@@ -334,8 +360,10 @@ class EstimateDraftRecovery:
 
     def offer_recovery(self) -> None:
         try:
-            record = self._waiting or self.repository.load()
+            record = self._waiting or self.repository.load(exclude=self._token)
             if record is None:
+                if self._timer.isActive():  # asked for from the Tools menu
+                    self.host._notify("There is no unfinished estimate to recover.")
                 return
             self._waiting = record
             self._set_status("Available")
@@ -345,20 +373,44 @@ class EstimateDraftRecovery:
                     raise RuntimeError("Recovery storage is busy; try again")
                 self._waiting = None
                 self._set_status("Ready")
+            elif reply == "cancel":
+                self._set_aside(record)
             elif reply == "restore":
                 data, rows = decode_draft(record.payload)
                 if (
-                    self.host.has_unsaved_changes()
+                    self._has_edit()
                     and not self.host.workflow_controller._confirm_unsaved(
                         "restoring the recovery copy"
                     )
                 ):
+                    self._set_aside(record)
                     return
+                self.drop_abandoned_copy()
+                opened = data["active_voucher_no"]
+                outdated = data["estimate_loaded"] and (
+                    data.get("saved_mark") is None
+                    or data["saved_mark"] != self.repository.saved_mark(opened)
+                )
+                if outdated:
+                    # Saving must not put old content over what is there now.
+                    data["estimate_loaded"] = False
+                    data["active_voucher_no"] = data["voucher_no"]
                 self._apply(data, rows)
-                self._token = record.token
+                self._token = (
+                    record.token if self.repository.reclaim(record.token) else None
+                )
                 self._last_payload = None
                 self._waiting = None
                 self._set_status("Restored")
+                if outdated:
+                    QMessageBox.information(
+                        self.host,
+                        "Opened as a New Estimate",
+                        f"Estimate {opened} is not the same as when this copy was "
+                        "made. It was saved again, given another number or deleted."
+                        "\n\nThe copy is open as a new estimate, so saving it will "
+                        "not replace anything.",
+                    )
         except Exception:
             self.host.logger.exception("Could not restore encrypted entry recovery")
             self._set_status("Recovery needs attention")

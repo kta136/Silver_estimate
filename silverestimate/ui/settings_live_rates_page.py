@@ -27,11 +27,10 @@ from silverestimate.infrastructure.settings import (
 @dataclass(frozen=True)
 class LiveRateSettingsState:
     visible: bool = True
-    automatic: bool = True
 
 
 class LiveRatesSettingsPage(QWidget):
-    """Own live-rate controls, persistence, and enable-state synchronization."""
+    """Own live-rate controls and persistence."""
 
     changed = Signal()
     refresh_requested = Signal()
@@ -80,9 +79,6 @@ class LiveRatesSettingsPage(QWidget):
         )
         self.live_enabled_checkbox.setChecked(state.visible)
         options_layout.addWidget(self.live_enabled_checkbox)
-        self.automatic_checkbox = QCheckBox("Keep it up to date automatically")
-        self.automatic_checkbox.setChecked(state.automatic)
-        options_layout.addWidget(self.automatic_checkbox)
         layout.addWidget(options)
 
         hint = QLabel(
@@ -118,10 +114,7 @@ class LiveRatesSettingsPage(QWidget):
         layout.addWidget(hint)
         layout.addStretch()
 
-        self.live_enabled_checkbox.toggled.connect(self._sync_enabled)
         self.live_enabled_checkbox.toggled.connect(self.changed.emit)
-        self.automatic_checkbox.toggled.connect(self.changed.emit)
-        self._sync_enabled(state.visible)
 
     def set_rate_status(self, value: str, status: str) -> None:
         self.rate_value.setText(value)
@@ -129,31 +122,19 @@ class LiveRatesSettingsPage(QWidget):
 
     def load_state(self) -> LiveRateSettingsState:
         return LiveRateSettingsState(
-            visible=self._settings.get_bool(SettingsKey.RATES_LIVE_ENABLED, True),
-            automatic=self._settings.get_bool(
-                SettingsKey.RATES_AUTO_REFRESH_ENABLED,
-                True,
-            ),
+            visible=self._settings.get_bool(SettingsKey.RATES_LIVE_ENABLED, True)
         )
 
     def state(self) -> LiveRateSettingsState:
-        return LiveRateSettingsState(
-            visible=self.live_enabled_checkbox.isChecked(),
-            automatic=self.automatic_checkbox.isChecked(),
-        )
+        return LiveRateSettingsState(visible=self.live_enabled_checkbox.isChecked())
 
     def restore_defaults(self) -> None:
         self.live_enabled_checkbox.setChecked(True)
-        self.automatic_checkbox.setChecked(True)
 
     def save(self) -> LiveRateSettingsState:
         state = self.state()
         self._settings.set(SettingsKey.RATES_LIVE_ENABLED, state.visible)
-        self._settings.set(SettingsKey.RATES_AUTO_REFRESH_ENABLED, state.automatic)
         return state
-
-    def _sync_enabled(self, visible: bool) -> None:
-        self.automatic_checkbox.setEnabled(visible)
 
 
 __all__ = ["LiveRateSettingsState", "LiveRatesSettingsPage"]

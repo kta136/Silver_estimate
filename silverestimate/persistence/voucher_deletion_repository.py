@@ -14,18 +14,26 @@ from silverestimate.domain.voucher_deletion import (
     numeric_voucher_key,
 )
 from silverestimate.persistence.database_driver import Cursor
+from silverestimate.persistence.draft_repository import saved_estimate_mark
 
 if TYPE_CHECKING:
     from silverestimate.persistence.database_manager import DatabaseManager
 
-# Shared with single-voucher deletion. The query must alias silver_bars as bars.
-PROTECTED_BAR_SQL = """(
+# Shared with saving and single-voucher deletion. The query must alias silver_bars
+# as bars. Being put in a list and taken out again leaves a bar free: only a step
+# other than those two, which means it was issued, marks it for good.
+BAR_WAS_ISSUED_SQL = """EXISTS (
+    SELECT 1 FROM bar_transfers AS transfers
+    WHERE transfers.silver_bar_id = bars.bar_id
+      AND (COALESCE(transfers.from_status, '') NOT IN ('In Stock', 'Assigned')
+           OR COALESCE(transfers.to_status, '') NOT IN ('In Stock', 'Assigned'))
+)"""
+PROTECTED_BAR_SQL = f"""(
     COALESCE(bars.status, '') != 'In Stock'
     OR bars.list_id IS NOT NULL
-    OR EXISTS (SELECT 1 FROM bar_transfers AS transfers
-               WHERE transfers.silver_bar_id = bars.bar_id)
+    OR {BAR_WAS_ISSUED_SQL}
 )"""
-PROTECTED_REASON = "Silver bars are assigned, issued, or have transfer history."
+PROTECTED_REASON = "Silver bars are in a list or have been issued."
 BATCH_SIZE = 400
 
 
@@ -157,22 +165,39 @@ class VoucherDeletionRepository:
 
     @staticmethod
     def _delete_matching_draft(cursor: Cursor, vouchers: set[str]) -> str | None:
+        """Delete recovery copies of these vouchers; return the entry's own token.
+
+        A copy that was set aside can share its number with a voucher that has
+        nothing to do with it, so it goes only if it was made from this very one.
+        """
+        cursor.execute("SELECT token, voucher_no, payload FROM kept_drafts")
+        for token, voucher_no, payload in cursor.fetchall():
+            number, mark = _draft_identity(voucher_no, payload)
+            if (
+                mark is not None
+                and number in vouchers
+                and mark == saved_estimate_mark(cursor, number)
+            ):
+                cursor.execute("DELETE FROM kept_drafts WHERE token=?", (token,))
         cursor.execute(
             "SELECT token, voucher_no, payload FROM estimate_draft WHERE slot=1"
         )
         record = cursor.fetchone()
-        if record is None:
-            return None
-        identity = record[1]
-        try:
-            payload = json.loads(record[2])
-            if isinstance(payload, dict):
-                active = payload.get("active_voucher_no")
-                if isinstance(active, str) and active.strip():
-                    identity = active.strip()
-        except ValueError, TypeError:
-            pass
-        if identity not in vouchers:
+        if record is None or _draft_identity(record[1], record[2])[0] not in vouchers:
             return None
         cursor.execute("DELETE FROM estimate_draft WHERE token=?", (record[0],))
         return str(record[0])
+
+
+def _draft_identity(voucher_no: str, payload: str) -> tuple[str, str | None]:
+    """Return a recovery copy's voucher, and the mark of the one it was changing."""
+    try:
+        data = json.loads(payload)
+    except ValueError, TypeError:
+        return voucher_no, None
+    if not isinstance(data, dict):
+        return voucher_no, None
+    active = data.get("active_voucher_no")
+    if isinstance(active, str) and active.strip():
+        voucher_no = active.strip()
+    return voucher_no, data.get("saved_mark")

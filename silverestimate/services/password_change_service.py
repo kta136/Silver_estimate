@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Callable, Literal
 
+from silverestimate.infrastructure.app_constants import MIN_PASSWORD_LENGTH
 from silverestimate.security import credential_store
 from silverestimate.security.credential_store import CredentialStoreError
 from silverestimate.services import auth_service
@@ -113,6 +114,7 @@ class PasswordChangeService:
     ) -> PasswordChangeResult:
         try:
             stored_main_hash = self._actions.get_credential("main")
+            unfinished = self._actions.get_credential("pending_main")
         except CredentialStoreError as exc:
             LOGGER.error(
                 "Secure credential store unavailable during password change: %s",
@@ -131,6 +133,17 @@ class PasswordChangeService:
             return PasswordChangeResult(
                 PasswordChangeStatus.FAILED,
                 f"Failed to read the current password credential: {exc}",
+            )
+
+        if unfinished:
+            # The database may already need the pending password. Replacing that
+            # entry could leave no stored password that opens it.
+            return PasswordChangeResult(
+                PasswordChangeStatus.FAILED,
+                "An earlier password change is not finished. Close Silver Estimate "
+                "and sign in again, then change the password.\n\n"
+                "If the old password does not open it, use the new one from that "
+                "change.",
             )
 
         try:
@@ -159,6 +172,7 @@ class PasswordChangeService:
                 "Failed to hash new passwords. Cannot save.",
             )
 
+        database_changed = False
         try:
             stored_backup_hash = self._actions.get_credential("backup")
             self._stage_credentials(
@@ -183,9 +197,13 @@ class PasswordChangeService:
                     ),
                 )
 
-            self._actions.set_credential("main", new_main_hash)
+            database_changed = True
+            # Recovery first: if the second write fails, the old main entry and
+            # the pending pair still let the next sign-in finish the change.
             self._actions.set_credential("backup", new_recovery_hash)
+            self._actions.set_credential("main", new_main_hash)
             self._delete_transitional_credentials()
+            LOGGER.info("Main and recovery passwords changed")
             return PasswordChangeResult(
                 PasswordChangeStatus.SUCCESS,
                 str(getattr(outcome, "message", "Passwords updated.")),
@@ -199,6 +217,13 @@ class PasswordChangeService:
             )
         except Exception as exc:
             LOGGER.error("Password change failed: %s", exc, exc_info=True)
+            if database_changed:
+                return PasswordChangeResult(
+                    PasswordChangeStatus.FAILED,
+                    "Your data now opens with the new main password, but Windows "
+                    "could not store it. Close Silver Estimate and sign in with the "
+                    f"new password to finish.\n\nDetails: {exc}",
+                )
             return PasswordChangeResult(
                 PasswordChangeStatus.FAILED,
                 f"Failed to save new password settings: {exc}",
@@ -220,10 +245,11 @@ class PasswordChangeService:
                 focus_field="current_password",
                 clear_fields=("current_password",),
             )
-        elif not request.new_main_password:
+        elif len(request.new_main_password) < MIN_PASSWORD_LENGTH:
             result = PasswordChangeResult(
                 PasswordChangeStatus.VALIDATION_FAILED,
-                "New main password cannot be empty.",
+                "New main password must contain at least "
+                f"{MIN_PASSWORD_LENGTH} characters.",
                 focus_field="new_main_password",
             )
         elif request.new_main_password != request.confirm_main_password:
@@ -233,10 +259,11 @@ class PasswordChangeService:
                 focus_field="confirm_main_password",
                 clear_fields=("confirm_main_password",),
             )
-        elif not request.new_recovery_password:
+        elif len(request.new_recovery_password) < MIN_PASSWORD_LENGTH:
             result = PasswordChangeResult(
                 PasswordChangeStatus.VALIDATION_FAILED,
-                "New recovery password cannot be empty.",
+                "New recovery password must contain at least "
+                f"{MIN_PASSWORD_LENGTH} characters.",
                 focus_field="new_recovery_password",
             )
         elif request.new_recovery_password != request.confirm_recovery_password:
@@ -269,7 +296,11 @@ class PasswordChangeService:
 
     def _delete_transitional_credentials(self) -> None:
         for kind in TRANSITIONAL_CREDENTIALS:
-            self._actions.delete_credential(kind)
+            try:
+                self._actions.delete_credential(kind)
+            except CredentialStoreError:
+                # Harmless leftover; the next sign-in clears it.
+                LOGGER.warning("Could not clear temporary credential %s", kind)
 
 
 def _change_database_password(

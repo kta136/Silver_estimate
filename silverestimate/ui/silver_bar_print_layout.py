@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from silverestimate.domain.numeric_policy import WEIGHT_PLACES
+from silverestimate.domain.numeric_policy import WEIGHT_PLACES, sum_values
 
 from .estimate_table_formatting import format_indian_number
 from .modern_print_primitives import PrintAlignment
@@ -118,8 +118,8 @@ def _build_list_layout(
 
 def _totals(bars: tuple[SilverBarPrintRow, ...]) -> tuple[float, float]:
     return (
-        sum(bar.weight for bar in bars),
-        sum(bar.fine_weight for bar in bars),
+        sum_values(bar.weight for bar in bars),
+        sum_values(bar.fine_weight for bar in bars),
     )
 
 

@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import weakref
 from typing import Any, Mapping
 
-from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QMessageBox
 from shiboken6 import isValid
 
@@ -31,18 +29,6 @@ class EstimateTableAdapter:
         return "PC" if str(value or "").strip().upper() == "PC" else "WT"
 
     @staticmethod
-    def _safe_focus_owner_code(owner_ref: "weakref.ReferenceType", row: int) -> None:
-        owner = owner_ref()
-        if owner is None:
-            return
-        try:
-            if not isValid(owner):
-                return
-            owner.table_controller.focus_on_code_column(row)
-        except RuntimeError:
-            return
-
-    @staticmethod
     def _qt_object_available(obj: Any) -> bool:
         if obj is None:
             return False
@@ -66,15 +52,6 @@ class EstimateTableAdapter:
     def _runtime_available(self) -> bool:
         return self._owner_runtime_available() and self._table_runtime_available()
 
-    def _safe_status(self, message: str, timeout: int) -> None:
-        owner = self._owner
-        if not self._owner_runtime_available():
-            return
-        try:
-            owner._status(message, timeout)
-        except RuntimeError:
-            return
-
     @staticmethod
     def _category_for_mode(owner) -> EstimateLineCategory:
         if getattr(owner, "return_mode", False):
@@ -93,7 +70,6 @@ class EstimateTableAdapter:
         table = self._table
         owner = self._owner
         table.blockSignals(True)
-        previous_row = getattr(owner, "current_row", -1)
         try:
             canonical_code = str(item_data.get("code", "") or "").strip()
             display_code = canonical_code.upper() if canonical_code else ""
@@ -126,8 +102,8 @@ class EstimateTableAdapter:
 
             # The row's category is established when the row is created or its
             # mode is selected. Item lookup must not reclassify an existing row.
-            owner.current_row = row_index
-            owner.totals_controller.calculate_net_weight()
+            table.recalculate_row(row_index)
+            owner.totals_controller.calculate_totals()
         except Exception as exc:  # pragma: no cover - UI failure reporting
             owner.logger.error(
                 "Error populating row %s: %s", row_index + 1, exc, exc_info=True
@@ -141,7 +117,6 @@ class EstimateTableAdapter:
             owner._status(f"Error populating row {row_index + 1}", 4000)
         finally:
             table.blockSignals(False)
-            owner.current_row = previous_row
 
     def add_empty_row(self) -> None:
         table = self._table
@@ -155,11 +130,6 @@ class EstimateTableAdapter:
                 last_row = table.rowCount() - 1
                 last_code = table.get_cell_text(last_row, COL_CODE).strip()
                 if not last_code:
-                    owner_ref = weakref.ref(owner)
-                    QTimer.singleShot(
-                        0,
-                        lambda: self._safe_focus_owner_code(owner_ref, last_row),
-                    )
                     return
 
             owner.processing_cell = True
@@ -168,12 +138,6 @@ class EstimateTableAdapter:
             if row < 0:
                 return
             self._apply_mode_category(row)
-
-            owner_ref = weakref.ref(owner)
-            QTimer.singleShot(
-                50,
-                lambda: self._safe_focus_owner_code(owner_ref, row),
-            )
         except RuntimeError:
             if not self._runtime_available():
                 return
@@ -182,7 +146,7 @@ class EstimateTableAdapter:
             if not self._runtime_available():
                 return
             owner.logger.error("Error adding empty row: %s", exc, exc_info=True)
-            self._safe_status("Unable to add new row", 3500)
+            owner._notify("A new row could not be added.", 3500, level="error")
         finally:
             if processing_cell_set and self._owner_runtime_available():
                 owner.processing_cell = False
@@ -210,18 +174,18 @@ class EstimateTableAdapter:
             )
 
     def focus_on_empty_row(self, *, update_visuals: bool = False) -> None:
+        """Open the first blank row's code, adding a row when there is none."""
         table = self._table
         owner = self._owner
-        empty_row_index = -1
-        for row in range(table.rowCount()):
-            if not table.get_cell_text(row, COL_CODE).strip():
-                empty_row_index = row
-                break
-
-        if empty_row_index != -1:
-            if update_visuals:
-                self.refresh_empty_row_type()
-                owner.totals_controller.calculate_totals()
-            owner.table_controller.focus_on_code_column(empty_row_index)
-        else:
+        if update_visuals:
+            self.refresh_empty_row_type()
+            owner.totals_controller.calculate_totals()
+        rows = range(table.rowCount())
+        blank = next(
+            (row for row in rows if not table.get_cell_text(row, COL_CODE).strip()),
+            None,
+        )
+        if blank is None:
             self.add_empty_row()
+            blank = table.rowCount() - 1
+        owner.table_controller.open_cell(blank, COL_CODE)

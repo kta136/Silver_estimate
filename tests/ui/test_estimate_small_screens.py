@@ -205,12 +205,6 @@ def test_type_goes_back_to_its_width_when_there_is_room_again(
     _drag_divider(widget, -120)
     qtbot.wait(120)
     assert table.columnWidth(COL_TYPE) < type_before
-    # What is saved is the width Type prefers, not the one it is squeezed to.
-    widget.layout_controller._save_column_widths_setting()
-    saved = widget.layout_controller._settings().value(
-        "ui/estimate_table_column_widths", type=str
-    )
-    assert int(saved.split(",")[COL_TYPE]) == type_before
 
     _drag_divider(widget, 200)
     qtbot.wait(120)

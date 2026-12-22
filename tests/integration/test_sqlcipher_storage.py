@@ -18,7 +18,6 @@ from silverestimate.persistence.database_manager import (
 )
 from silverestimate.persistence.storage_metadata import (
     RekeyJournal,
-    RestoreJournal,
     StorageMetadataError,
     sha256_file,
     write_journal,
@@ -119,13 +118,11 @@ def test_encrypted_backup_historical_password_restore_and_rekey(tmp_path):
     assert outcome.status is MaintenanceStatus.SUCCESS
     manager.conn.execute("UPDATE items SET name='After' WHERE code='B1'")
     manager.conn.commit()
-    restore = manager.stage_encrypted_restore(backup.path, "old-password")
-    assert restore.status is MaintenanceStatus.STAGED_RESTART_REQUIRED
-    manager.close()
+    restore = manager.restore_encrypted_backup(backup.path, "old-password")
+    assert restore.status is MaintenanceStatus.SUCCESS
 
     reopened = DatabaseManager(str(path), "new-password", device_secret=DEVICE_SECRET)
     try:
-        assert reopened.open_status is DatabaseOpenStatus.RESTORE_ACTIVATED
         assert (
             reopened.conn.execute("SELECT name FROM items WHERE code='B1'").fetchone()[
                 0
@@ -152,7 +149,7 @@ def test_encrypted_backup_rejects_a_foreign_device_secret(tmp_path):
     )
     try:
         with pytest.raises(StorageMetadataError, match="different PC"):
-            foreign.stage_encrypted_restore(backup.path, "source-password")
+            foreign.restore_encrypted_backup(backup.path, "source-password")
     finally:
         foreign.close()
 
@@ -173,40 +170,6 @@ def test_maintenance_blocks_new_readers_until_existing_reader_drains(tmp_path):
     finally:
         reader.close()
         manager.close()
-
-
-def test_invalid_pending_restore_rolls_back_to_original_database(tmp_path):
-    path = tmp_path / "estimation.db"
-    manager = DatabaseManager(str(path), "password", device_secret=DEVICE_SECRET)
-    manager.conn.execute("INSERT INTO items(code,name) VALUES('SAFE','Original')")
-    manager.conn.commit()
-    manager.close()
-
-    staged = path.with_suffix(".restore.staged")
-    staged.write_bytes(b"not a SQLCipher database")
-    write_journal(
-        path.with_suffix(".restore.json"),
-        RestoreJournal(
-            version=1,
-            phase="ready",
-            staged_path=str(staged),
-            staged_sha256=sha256_file(staged),
-            retained_path=str(path.with_suffix(".pre-restore.sqlcipher")),
-        ),
-    )
-
-    reopened = DatabaseManager(str(path), "password", device_secret=DEVICE_SECRET)
-    try:
-        assert (
-            reopened.conn.execute(
-                "SELECT name FROM items WHERE code='SAFE'"
-            ).fetchone()[0]
-            == "Original"
-        )
-    finally:
-        reopened.close()
-    assert path.with_suffix(".restore.failed").exists()
-    assert not path.with_suffix(".restore.json").exists()
 
 
 def test_interrupted_rekey_target_is_never_selected_by_filename(tmp_path):

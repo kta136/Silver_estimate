@@ -12,6 +12,7 @@ from PySide6.QtPrintSupport import QPrinter, QPrinterInfo
 from silverestimate.infrastructure.settings import (
     SettingsKey,
     as_settings_store,
+    get_app_settings,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -19,6 +20,7 @@ LOGGER = logging.getLogger(__name__)
 DEFAULT_PRINT_MARGINS = (10, 2, 10, 2)
 DEFAULT_PAGE_SIZE = "A4"
 DEFAULT_ORIENTATION = "Landscape"
+DEFAULT_PREVIEW_ZOOM = 1.25
 SUPPORTED_ORIENTATIONS = ("Portrait", "Landscape")
 
 _PAGE_SIZE_IDS = {
@@ -70,13 +72,19 @@ def load_print_page_settings(settings) -> PrintPageSettings:
     page_size, page_size_name, width_mm, height_mm = _load_page_size(store)
     return PrintPageSettings(
         margins=load_margins(store),
-        default_printer=store.get_text(SettingsKey.PRINT_DEFAULT_PRINTER),
+        default_printer=load_default_printer(store),
         page_size=page_size,
         page_size_name=page_size_name,
         page_width_mm=width_mm,
         page_height_mm=height_mm,
         orientation=load_orientation(store),
     )
+
+
+def load_default_printer(settings) -> str:
+    """Return the saved printer name, or nothing for the system default."""
+    store = as_settings_store(settings)
+    return _clean_text(store.get_text(SettingsKey.PRINT_DEFAULT_PRINTER))
 
 
 def save_print_page_settings(settings, state: PrintPageSettings) -> None:
@@ -125,9 +133,17 @@ def apply_print_page_settings_to_printer(
     *,
     include_default_printer: bool = True,
 ) -> None:
-    """Apply persisted page preferences to a QPrinter."""
+    """Apply persisted page preferences to a QPrinter.
+
+    Qt answers an unknown printer name by quietly using another printer. A
+    saved printer that is missing is therefore left unset here, and
+    ``validate_quick_print_printer`` stops the print and names it.
+    """
     if include_default_printer and state.default_printer:
-        printer.setPrinterName(state.default_printer)
+        if state.default_printer in available_printer_names():
+            printer.setPrinterName(state.default_printer)
+        else:
+            LOGGER.warning("The saved printer is not available")
     printer.setPageSize(state.to_qpage_size())
     printer.setPageOrientation(qt_orientation(state.orientation))
     printer.setPageMargins(
@@ -136,43 +152,34 @@ def apply_print_page_settings_to_printer(
     )
 
 
-def save_printer_page_settings(
+def save_page_layout_changes(
     settings,
-    printer: QPrinter,
+    before: QPageLayout,
+    after: QPageLayout,
     *,
-    clear_empty_default: bool = False,
+    include_margins: bool = True,
 ) -> None:
-    """Persist the page setup currently held by a QPrinter."""
+    """Persist what changed between two page layouts, and nothing else.
+
+    A printer raises margins to its own minimum and may offer other paper, so
+    its current layout is not always what the user chose.
+    """
     store = as_settings_store(settings)
-    printer_name = _clean_text(printer.printerName())
-    if printer_name:
-        store.set(SettingsKey.PRINT_DEFAULT_PRINTER, printer_name)
-    elif clear_empty_default:
-        store.remove(SettingsKey.PRINT_DEFAULT_PRINTER)
+    if after.orientation() != before.orientation():
+        store.set(SettingsKey.PRINT_ORIENTATION, orientation_name(after.orientation()))
 
-    orientation = orientation_name(printer.pageLayout().orientation())
-    store.set(SettingsKey.PRINT_ORIENTATION, orientation)
+    page_size = after.pageSize()
+    if not page_size.isEquivalentTo(before.pageSize()):
+        label = page_size_label(page_size)
+        size_mm = page_size.size(QPageSize.Unit.Millimeter)
+        store.set(SettingsKey.PRINT_PAGE_SIZE, label)
+        store.set(SettingsKey.PRINT_PAGE_SIZE_NAME, page_size.name() or label)
+        store.set(SettingsKey.PRINT_PAGE_WIDTH_MM, _round_mm(size_mm.width()))
+        store.set(SettingsKey.PRINT_PAGE_HEIGHT_MM, _round_mm(size_mm.height()))
 
-    page_size = printer.pageLayout().pageSize()
-    label = page_size_label(page_size)
-    size_mm = page_size.size(QPageSize.Unit.Millimeter)
-    store.set(SettingsKey.PRINT_PAGE_SIZE, label)
-    store.set(SettingsKey.PRINT_PAGE_SIZE_NAME, page_size.name() or label)
-    store.set(SettingsKey.PRINT_PAGE_WIDTH_MM, _round_mm(size_mm.width()))
-    store.set(SettingsKey.PRINT_PAGE_HEIGHT_MM, _round_mm(size_mm.height()))
-
-    margins = printer.pageLayout().margins(QPageLayout.Unit.Millimeter)
-    store.set(
-        SettingsKey.PRINT_MARGINS,
-        serialize_margins(
-            (
-                max(0, int(round(margins.left()))),
-                max(0, int(round(margins.top()))),
-                max(0, int(round(margins.right()))),
-                max(0, int(round(margins.bottom()))),
-            )
-        ),
-    )
+    margins = _whole_margins(after)
+    if include_margins and margins != _whole_margins(before):
+        store.set(SettingsKey.PRINT_MARGINS, serialize_margins(margins))
 
 
 def copy_printer_page_layout(source: QPrinter, target: QPrinter) -> None:
@@ -212,6 +219,16 @@ def load_margins(settings) -> tuple[int, int, int, int]:
 
 def serialize_margins(margins: tuple[int, int, int, int]) -> str:
     return ",".join(str(max(0, int(value))) for value in margins)
+
+
+def _whole_margins(layout: QPageLayout) -> tuple[int, int, int, int]:
+    margins = layout.margins(QPageLayout.Unit.Millimeter)
+    return (
+        max(0, round(margins.left())),
+        max(0, round(margins.top())),
+        max(0, round(margins.right())),
+        max(0, round(margins.bottom())),
+    )
 
 
 def load_orientation(settings) -> str:
@@ -261,9 +278,9 @@ def page_size_label(page_size: QPageSize) -> str:
 def available_printer_names() -> set[str]:
     try:
         return {
-            _clean_text(printer.printerName())
-            for printer in QPrinterInfo.availablePrinters()
-            if _clean_text(printer.printerName())
+            name
+            for printer_name in QPrinterInfo.availablePrinterNames()
+            if (name := _clean_text(printer_name))
         }
     except Exception as exc:
         LOGGER.warning("Failed to read available printers: %s", exc)
@@ -278,9 +295,14 @@ def default_printer_name() -> str:
 
 
 def validate_quick_print_printer(printer: QPrinter) -> tuple[bool, str]:
-    """Return whether quick print has a usable target printer."""
+    """Return whether quick print has a usable target printer.
+
+    The saved printer decides, not the one Qt fell back to without it.
+    """
     names = available_printer_names()
-    printer_name = _clean_text(printer.printerName())
+    current_name = _clean_text(printer.printerName())
+    saved_name = load_default_printer(get_app_settings())
+    printer_name = saved_name or current_name
     if not names:
         return (
             False,
@@ -291,6 +313,13 @@ def validate_quick_print_printer(printer: QPrinter) -> tuple[bool, str]:
             False,
             f"The selected printer '{printer_name}' is no longer available. "
             "Choose another printer before quick printing.",
+        )
+    if saved_name and current_name != saved_name:
+        # It came back after this preview opened on another printer.
+        return (
+            False,
+            f"This preview was opened while '{saved_name}' was not available. "
+            "Close it and open it again to print there.",
         )
     if not printer_name:
         system_default = default_printer_name()

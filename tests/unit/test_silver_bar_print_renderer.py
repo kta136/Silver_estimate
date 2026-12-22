@@ -105,3 +105,18 @@ def test_list_document_groups_large_values_and_validates_numbers() -> None:
             {"list_identifier": "LIST-001"},
             [{"weight": "not-a-number"}],
         )
+
+
+def test_list_totals_add_the_recorded_weights_exactly() -> None:
+    # Plain float addition gives 317.66499999999996, which would print 317.66.
+    document = SilverBarListPrintDocument.from_rows(
+        {"list_identifier": "LIST-001"},
+        [
+            {"weight": 84.006, "purity": 100, "fine_weight": 84.006},
+            {"weight": 233.659, "purity": 100, "fine_weight": 233.659},
+        ],
+    )
+
+    rendered = SilverBarPrintRenderer().build_layout(document).normalized_text()
+
+    assert "TOTAL (2) | 317.67 |  | 317.67" in rendered

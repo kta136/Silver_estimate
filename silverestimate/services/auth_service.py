@@ -322,6 +322,7 @@ def perform_data_wipe(
             database.with_suffix(".binding.json"),
             database.with_suffix(".rekey.target"),
             database.with_suffix(".restore.staged"),
+            database.with_suffix(".restore.failed"),
             database.with_suffix(".binding.target"),
             database.with_suffix(".pre-rekey.sqlcipher"),
             database.with_suffix(".pre-restore.sqlcipher"),
@@ -340,6 +341,12 @@ def perform_data_wipe(
             if resolved.parent == parent_dir and resolved.exists():
                 resolved.unlink()
                 _log("info", "Removed encrypted database artifact: %s", resolved)
+
+        # Working folders of a backup or restore that was cut short hold copies.
+        for leftover in parent_dir.glob(".silverestimate-*"):
+            if leftover.is_dir():
+                shutil.rmtree(leftover)
+                _log("info", "Removed unfinished maintenance folder: %s", leftover)
 
         for kind in (
             "main",

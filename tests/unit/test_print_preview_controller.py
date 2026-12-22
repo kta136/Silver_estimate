@@ -2,9 +2,14 @@ from dataclasses import asdict
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QSizeF, Qt
+from PySide6.QtCore import QEvent, QMarginsF, QSizeF, Qt, QTimer
 from PySide6.QtGui import QAction, QFont, QKeySequence, QPageLayout, QPageSize
-from PySide6.QtPrintSupport import QPrinter, QPrintPreviewWidget
+from PySide6.QtPrintSupport import (
+    QAbstractPrintDialog,
+    QPrintDialog,
+    QPrinter,
+    QPrintPreviewWidget,
+)
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -21,6 +26,10 @@ from PySide6.QtWidgets import (
 
 from silverestimate.infrastructure.settings import get_app_settings
 from silverestimate.ui.estimate_print_document import EstimatePrintDocument
+from silverestimate.ui.modern_print_primitives import (
+    PrintLayoutError,
+    paint_notice,
+)
 from silverestimate.ui.print_payload_builder import (
     PrintPayloadBuilder,
     PrintPreviewPayload,
@@ -484,46 +493,230 @@ def test_focus_preview_activates_dialog_and_document_view():
     assert preview_widget.focus_reasons == [Qt.FocusReason.ActiveWindowFocusReason]
 
 
-def test_preview_defaults_persist_updated_print_preferences(
-    qt_app, monkeypatch, settings_stub
+def _print_settings() -> dict[str, object]:
+    settings = get_app_settings()
+    return {
+        key: settings.value(key)
+        for key in settings.allKeys()
+        if key.startswith("print/")
+    }
+
+
+def _open_and_close(monkeypatch, controller, payload, use=lambda preview: None):
+    """Open a real preview, let ``use`` act in it, then close it."""
+
+    def run(preview):
+        use(preview)
+        preview.reject()
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(PrintPreviewDialog, "exec", run)
+    return controller.open_preview(payload)
+
+
+@pytest.mark.parametrize("saved_zoom", [None, 1.25])
+def test_closing_a_preview_saves_nothing_that_was_not_changed(
+    qt_app, monkeypatch, settings_stub, saved_zoom
 ):
     del qt_app, settings_stub
-    persisted_tunch = []
-    controller = PrintPreviewController(
-        printer=QPrinter(),
-        render_document=lambda *args: None,
-        persist_tunch_visibility=persisted_tunch.append,
-    )
-    monkeypatch.setattr(controller._printer, "printerName", lambda: "Warehouse Printer")
-    controller._printer.setPageOrientation(QPageLayout.Orientation.Portrait)
-    controller._printer.setPageSize(QPageSize(QPageSize.PageSizeId.Legal))
-    # Read the actual margins the printer reports (null printer enforces its own minimums)
-    actual_margins = controller._printer.pageLayout().margins(
-        QPageLayout.Unit.Millimeter
-    )
-    expected_margins_str = ",".join(
-        str(max(0, int(round(v))))
-        for v in (
-            actual_margins.left(),
-            actual_margins.top(),
-            actual_margins.right(),
-            actual_margins.bottom(),
-        )
-    )
-    payload = _estimate_payload()
-
-    controller._preferences.save_preview_defaults(controller._printer, payload)
-
     settings = get_app_settings()
-    assert settings.value("print/default_printer") == "Warehouse Printer"
-    assert settings.value("print/orientation") == "Portrait"
-    assert settings.value("print/page_size") == "Legal"
-    assert settings.value("print/page_size_name") == "Legal"
-    assert settings.value("print/page_width_mm") == 215.9
-    assert settings.value("print/page_height_mm") == 355.6
-    assert settings.value("print/margins") == expected_margins_str
-    assert settings.value("print/show_tunch", type=bool) is False
-    assert persisted_tunch == [False]
+    settings.setValue("print/default_printer", "Missing Printer")
+    settings.setValue("print/margins", "10,2,10,2")
+    if saved_zoom is not None:
+        settings.setValue("print/preview_zoom", saved_zoom)
+    before = _print_settings()
+    # A printer that raises small margins to its own minimum.
+    printer = QPrinter()
+    printer.setPageMargins(QMarginsF(10, 6, 10, 6), QPageLayout.Unit.Millimeter)
+    controller = PrintPreviewController(
+        printer=printer, render_document=lambda *args: None
+    )
+
+    _open_and_close(monkeypatch, controller, _estimate_payload())
+
+    assert _print_settings() == before
+
+
+def test_choices_made_in_a_preview_are_remembered(qt_app, monkeypatch, settings_stub):
+    del qt_app, settings_stub
+    shown_tunch = []
+    printer = QPrinter()
+    printer.setPageOrientation(QPageLayout.Orientation.Landscape)
+    controller = PrintPreviewController(
+        printer=printer,
+        render_document=lambda *args: None,
+        persist_tunch_visibility=shown_tunch.append,
+    )
+
+    def use(preview):
+        preview.findChild(QCheckBox, "PreviewTunchCheckbox").setChecked(True)
+        preview.findChild(QSpinBox, "PreviewZoomSpin").setValue(150)
+        preview.findChild(QComboBox, "PreviewOrientationCombo").setCurrentText(
+            "Portrait"
+        )
+
+    _open_and_close(monkeypatch, controller, _estimate_payload(), use)
+
+    assert _print_settings() == {
+        "print/show_tunch": True,
+        "print/preview_zoom": 1.5,
+        "print/orientation": "Portrait",
+    }
+    assert shown_tunch == [True]
+
+
+def test_choosing_fit_width_replaces_a_saved_zoom(qt_app, monkeypatch, settings_stub):
+    del qt_app, settings_stub
+    get_app_settings().setValue("print/preview_zoom", 1.75)
+    controller = PrintPreviewController(
+        printer=QPrinter(), render_document=lambda *args: None
+    )
+
+    _open_and_close(
+        monkeypatch,
+        controller,
+        _estimate_payload(),
+        lambda preview: preview.preview_widget.fitToWidth(),
+    )
+
+    assert controller._preferences.load_zoom().use_fit_width
+
+
+def test_page_setup_saves_its_changes_and_updates_the_orientation_box(
+    qtbot, monkeypatch, settings_stub
+):
+    del settings_stub
+    printer = QPrinter()
+    printer.setPageOrientation(QPageLayout.Orientation.Landscape)
+    printer.setPageMargins(QMarginsF(10, 10, 10, 10), QPageLayout.Unit.Millimeter)
+    controller = PrintPreviewController(
+        printer=printer, render_document=lambda *args: None
+    )
+    preview = PrintPreviewDialog(printer)
+    qtbot.addWidget(preview)
+    controller._toolbar_builder.build(
+        _preview_session(preview, _estimate_payload()), None
+    )
+    orientation = preview.findChild(QComboBox, "PreviewOrientationCombo")
+    assert orientation.currentText() == "Landscape"
+
+    class _PageSetup:
+        def __init__(self, target, _parent):
+            self.target = target
+
+        def exec(self):
+            self.target.setPageSize(
+                QPageSize(
+                    QSizeF(120.0, 190.0), QPageSize.Unit.Millimeter, "Counter Slip"
+                )
+            )
+            self.target.setPageOrientation(QPageLayout.Orientation.Portrait)
+            self.target.setPageMargins(
+                QMarginsF(12, 13, 14, 15), QPageLayout.Unit.Millimeter
+            )
+            return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(
+        "silverestimate.ui.print_preview_page_setup.QPageSetupDialog", _PageSetup
+    )
+
+    assert controller._page_setup.open_page_setup(preview)
+
+    assert orientation.currentText() == "Portrait"
+    assert _print_settings() == {
+        "print/orientation": "Portrait",
+        "print/page_size": "Counter Slip",
+        "print/page_size_name": "Counter Slip",
+        "print/page_width_mm": 120.0,
+        "print/page_height_mm": 190.0,
+        "print/margins": "12,13,14,15",
+    }
+
+
+def test_printer_setup_saves_the_printer_but_not_its_own_minimum_margins(
+    qtbot, monkeypatch, settings_stub
+):
+    del settings_stub
+    printer = QPrinter()
+    printer.setPageMargins(QMarginsF(10, 10, 10, 10), QPageLayout.Unit.Millimeter)
+    monkeypatch.setattr(printer, "printerName", lambda: "Counter Printer")
+    controller = PrintPreviewController(
+        printer=printer, render_document=lambda *args: None
+    )
+    preview = PrintPreviewDialog(printer)
+    qtbot.addWidget(preview)
+    offered = {}
+
+    class _PrintDialog(QPrintDialog):
+        def exec(self):
+            offered["page range"] = self.testOption(
+                QAbstractPrintDialog.PrintDialogOption.PrintPageRange
+            )
+            self.printer().setPageMargins(
+                QMarginsF(10, 20, 10, 20), QPageLayout.Unit.Millimeter
+            )
+            return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(
+        "silverestimate.ui.print_preview_page_setup.QPrintDialog", _PrintDialog
+    )
+
+    assert controller._page_setup.choose_printer(preview)
+
+    assert _print_settings() == {"print/default_printer": "Counter Printer"}
+    # Reports always print whole, so a range must not be offered.
+    assert offered == {"page range": False}
+
+
+def test_a_closed_preview_is_deleted_with_its_timer(
+    qtbot, qt_app, monkeypatch, settings_stub
+):
+    del settings_stub
+    screen = QWidget()
+    qtbot.addWidget(screen)
+    controller = PrintPreviewController(
+        printer=QPrinter(), render_document=lambda *args: None
+    )
+
+    def run(preview):
+        zoom = preview.findChild(QSpinBox, "PreviewZoomSpin")
+        poll = next(t for t in zoom.findChildren(QTimer) if t.interval() == 150)
+        assert poll.isActive()
+        preview.reject()
+        assert not poll.isActive()
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(PrintPreviewDialog, "exec", run)
+    for _ in range(3):
+        controller.open_preview(_estimate_payload(), parent_widget=screen)
+    qt_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    assert screen.findChildren(PrintPreviewDialog) == []
+    assert controller._navigation._wheel_zoom_filters == {}
+
+
+def test_a_preview_that_does_not_fit_shows_the_reason_on_the_page(qtbot, monkeypatch):
+    def refuse(_printer, _document):
+        raise PrintLayoutError("The printable page is too small for report rows.")
+
+    drawn = []
+    monkeypatch.setattr(
+        "silverestimate.ui.print_preview_session.paint_notice",
+        lambda printer, text: (drawn.append(text), paint_notice(printer, text)),
+    )
+    printer = QPrinter()
+    preview = PrintPreviewDialog(printer)
+    qtbot.addWidget(preview)
+    session = PrintPreviewSession(
+        preview=preview, payload=_estimate_payload(), render_document=refuse
+    )
+    session.bind_renderer()
+
+    session.refresh()
+
+    assert preview.preview_widget.pageCount() == 1
+    assert "too small for report rows" in drawn[0]
+    assert "smaller print font" in drawn[0]
 
 
 def test_preview_tunch_toggle_refreshes(qtbot) -> None:
@@ -540,31 +733,30 @@ def test_preview_tunch_toggle_refreshes(qtbot) -> None:
     assert session.payload.show_tunch is True
 
 
-def test_preview_defaults_store_custom_page_size_dimensions(qt_app, settings_stub):
-    del qt_app, settings_stub
-    controller = PrintPreviewController(
-        printer=QPrinter(),
-        render_document=lambda *args: None,
+def test_preview_opens_the_bottom_margin_only_while_the_page_is_drawn(qtbot):
+    # Qt greys out what lies in the margins, and bar lists print into the bottom.
+    printer = QPrinter()
+    printer.setPageMargins(QMarginsF(10, 11, 12, 30), QPageLayout.Unit.Millimeter)
+    preview = PrintPreviewDialog(printer)
+    qtbot.addWidget(preview)
+    session = PrintPreviewSession(
+        preview=preview,
+        payload=_estimate_payload(),
+        render_document=lambda *_args: None,
     )
-    custom_page = QPageSize(
-        QSizeF(120.0, 190.0), QPageSize.Unit.Millimeter, "Counter Slip"
-    )
-    controller._printer.setPageSize(custom_page)
-    payload = PrintPreviewPayload(
-        document=_report_document(),
-        title="Print Preview",
-        document_kind="silver_bar_list",
-        identifier="LIST-001",
-        suggested_filename="List.pdf",
+    session.bind_renderer()
+    while_drawn = []
+    preview.preview_widget.paintRequested.connect(
+        lambda target: while_drawn.append(target.pageLayout())
     )
 
-    controller._preferences.save_preview_defaults(controller._printer, payload)
+    session.refresh()
 
-    settings = get_app_settings()
-    assert settings.value("print/page_size") == "Counter Slip"
-    assert settings.value("print/page_size_name") == "Counter Slip"
-    assert settings.value("print/page_width_mm") == 120.0
-    assert settings.value("print/page_height_mm") == 190.0
+    unit = QPageLayout.Unit.Millimeter
+    assert while_drawn[0].margins(unit).bottom() < 30
+    margins = printer.pageLayout().margins(unit)
+    assert [round(margins.left()), round(margins.top())] == [10, 11]
+    assert [round(margins.right()), round(margins.bottom())] == [12, 30]
 
 
 @pytest.fixture

@@ -104,7 +104,11 @@ class ItemMasterTableModel(QAbstractTableModel):
     def sort(
         self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder
     ) -> None:
-        if not (0 <= column < self.columnCount()):
+        if column < 0:
+            # No column: rows loaded from here on keep the order they come in.
+            self._sort_column = None
+            return
+        if column >= self.columnCount():
             return
         self._sort_column = int(column)
         self._sort_order = order

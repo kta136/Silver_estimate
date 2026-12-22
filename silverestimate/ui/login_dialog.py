@@ -16,7 +16,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from silverestimate.infrastructure.app_constants import APP_NAME, APP_VERSION
+from silverestimate.infrastructure.app_constants import (
+    APP_NAME,
+    APP_VERSION,
+    MIN_PASSWORD_LENGTH,
+)
 from silverestimate.infrastructure.paths import get_asset_path
 from silverestimate.infrastructure.windows_integration import bring_window_to_front
 
@@ -38,8 +42,6 @@ class LoginDialog(QDialog):
     and recovery passwords side by side so the whole dialog stays well inside
     a 1366x768 screen, even with Windows scaled to 125%.
     """
-
-    MIN_PASSWORD_LENGTH = 8
 
     def __init__(self, is_setup=False, parent=None):
         super().__init__(parent)
@@ -608,18 +610,17 @@ class LoginDialog(QDialog):
         confirm_backup: str,
     ) -> str | None:
         error: str | None = None
-        if len(password) < self.MIN_PASSWORD_LENGTH:
+        if len(password) < MIN_PASSWORD_LENGTH:
             error = (
-                f"Main password must contain at least {self.MIN_PASSWORD_LENGTH} "
-                "characters."
+                f"Main password must contain at least {MIN_PASSWORD_LENGTH} characters."
             )
         elif password != confirm_main:
             error = "Main passwords do not match."
         elif not backup_password:
             error = "Recovery password cannot be empty."
-        elif len(backup_password) < self.MIN_PASSWORD_LENGTH:
+        elif len(backup_password) < MIN_PASSWORD_LENGTH:
             error = (
-                f"Recovery password must contain at least {self.MIN_PASSWORD_LENGTH} "
+                f"Recovery password must contain at least {MIN_PASSWORD_LENGTH} "
                 "characters."
             )
         elif password == backup_password:

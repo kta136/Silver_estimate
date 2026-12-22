@@ -132,11 +132,30 @@ class DatabaseRepositoryFacadeMixin:
     ) -> VoucherDeletionResult:
         return self.estimates_repo.delete_voucher_range(preview)
 
+    def estimate_exists(self, voucher_no):
+        return self.estimates_repo.estimate_exists(voucher_no)
+
     def save_estimate_atomic(
-        self, voucher_no, date, silver_rate, regular_items, return_items, totals
+        self,
+        voucher_no,
+        date,
+        silver_rate,
+        regular_items,
+        return_items,
+        totals,
+        *,
+        original_voucher_no=None,
+        draft_token=None,
     ):
         return self.estimates_repo.save_estimate_atomic(
-            voucher_no, date, silver_rate, regular_items, return_items, totals
+            voucher_no,
+            date,
+            silver_rate,
+            regular_items,
+            return_items,
+            totals,
+            original_voucher_no=original_voucher_no,
+            draft_token=draft_token,
         )
 
     def delete_single_estimate(self, voucher_no):

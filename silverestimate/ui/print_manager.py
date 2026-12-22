@@ -5,7 +5,7 @@ from PySide6.QtGui import QFont
 from PySide6.QtPrintSupport import QPrinter
 
 from silverestimate.infrastructure.settings import SettingsKey, get_app_settings
-from silverestimate.services.settings_service import SettingsService
+from silverestimate.services.settings_service import FontSettings, SettingsService
 
 from .estimate_print_document import EstimatePrintDocument
 from .estimate_print_renderer import EstimatePrintRenderer
@@ -31,12 +31,15 @@ class PrintManager:
     """Coordinate typed print payloads, preview, PDF export, and printing."""
 
     def __init__(self, db_manager, print_font=None):
-        """Initialize the print manager, accepting an optional print font."""
+        """Use the saved print font; ``print_font`` applies until one is saved.
+
+        Estimates and bar lists each build their own manager. Reading the saved
+        font here makes a font chosen in one apply to the other at once.
+        """
         self.db_manager = db_manager
-        if print_font is not None:
-            self.print_font = print_font
-        else:
-            self.print_font = QFont("Arial", 8)
+        self.print_font = SettingsService().load_print_font(
+            print_font if print_font is not None else QFont("Arial", 8)
+        )
 
         self.printer = QPrinter(QPrinter.PrinterMode.HighResolution)
         settings = get_app_settings()
@@ -87,11 +90,8 @@ class PrintManager:
         self.show_tunch = bool(visible)
 
     def _set_print_font(self, font: QFont) -> None:
-        """Apply and persist a preview-selected estimate print font."""
-        size = font.pointSizeF()
-        self.print_font.setFamily(font.family())
-        self.print_font.setPointSizeF(max(1.0, size))
-        self.print_font.setBold(font.bold())
+        """Apply and persist the print font chosen in a preview."""
+        self.print_font = FontSettings.from_qfont(font).to_qfont()
         SettingsService().save_print_font(self.print_font)
 
     def show_preview(

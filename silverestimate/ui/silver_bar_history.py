@@ -25,7 +25,10 @@ from PySide6.QtWidgets import (
 
 from silverestimate.domain.numeric_policy import fixed_decimal
 from silverestimate.domain.pagination import Page, SilverBarHistoryCursor
-from silverestimate.domain.silver_bar_workspace import BarListSnapshot
+from silverestimate.domain.silver_bar_workspace import (
+    BarListSnapshot,
+    normalize_weight_prefix,
+)
 from silverestimate.infrastructure.latest_request_runner import LatestRequestRunner
 from silverestimate.infrastructure.paged_load_state import PagedLoadState
 from silverestimate.persistence.silver_bar_query_repository import (
@@ -126,7 +129,15 @@ def _load_details(request: tuple[Callable, int], cancel: threading.Event):
 
 
 class SilverBarHistoryDialog(QDialog):
-    def __init__(self, db_manager, parent=None, *, from_list_screen: bool = False):
+    def __init__(
+        self,
+        db_manager,
+        parent=None,
+        *,
+        from_list_screen: bool = False,
+        bar_weight: str = "",
+    ):
+        """Open on the saved lists, or on every bar whose weight starts so."""
         super().__init__(parent)
         self.db_manager = db_manager
         # Opened from the Silver Bars screen, closing returns to its list.
@@ -166,7 +177,11 @@ class SilverBarHistoryDialog(QDialog):
             self, message="Preparing list for printing…"
         )
         self.init_ui()
-        self.refresh()
+        if bar_weight:
+            self.weight_edit.setText(bar_weight)
+            self.view_combo.setCurrentIndex(1)
+        else:
+            self.refresh()
         QTimer.singleShot(0, self.focus_search)
 
     def init_ui(self):
@@ -302,6 +317,7 @@ class SilverBarHistoryDialog(QDialog):
         self.weight_edit = QLineEdit()
         self.weight_edit.setPlaceholderText("Weight (g)")
         self.weight_edit.setAccessibleName("Filter bar weight in grams")
+        self.weight_edit.setToolTip("Shows bars whose weight starts with these digits")
         self.weight_edit.setMaximumWidth(110)
         row.addWidget(self.weight_edit)
         self.status_combo = OptionGroup("chips")
@@ -310,7 +326,6 @@ class SilverBarHistoryDialog(QDialog):
             ("Available", "In Stock"),
             ("In active list", "Assigned"),
             ("Issued", "Issued"),
-            ("Sold", "Sold"),
         ):
             self.status_combo.addItem(text, value)
         self.status_combo.setAccessibleName("Bar status")
@@ -626,13 +641,23 @@ class SilverBarHistoryDialog(QDialog):
         if not append:
             self._bars_page_state.reset()
             self.bars_model.clear_rows()
+        weight = self.weight_edit.text().strip()
+        try:
+            weight = normalize_weight_prefix(weight) if weight else ""
+        except ValueError as exc:
+            # Show no bars rather than bars the filter was not applied to.
+            self._bars_load_runner.cancel()
+            self._loading[1] = False
+            self._message(str(exc), error=True)
+            self._update_actions()
+            return
         self._loading[1] = True
         self._message("Loading bars…")
         self._bars_load_runner.submit(
             _BarsHistoryRequest(
                 self.db_manager.open_read_connection,
                 self.voucher_edit.text().strip(),
-                self.weight_edit.text().strip(),
+                weight,
                 self.status_combo.currentData(),
                 self._bars_page_state.cursor,
                 append,
@@ -856,9 +881,10 @@ class SilverBarHistoryDialog(QDialog):
                 default_to_cancel=True,
             ):
                 return
-            if not self.db_manager.reactivate_silver_bar_list(snapshot.list_id):
+            result = self.db_manager.reactivate_silver_bar_list(snapshot.list_id)
+            if result.failure:
                 self._message(
-                    "Could not reopen this list. Refresh and try again.", error=True
+                    f"Could not reopen this list. {result.failure.message}", error=True
                 )
                 return
         self._choose_for_editing(snapshot.list_id)
@@ -951,6 +977,8 @@ class SilverBarHistoryDialog(QDialog):
             )
             for index in table.selectionModel().selectedRows()
         ]
+        if not rows:
+            return
         QApplication.clipboard().setText("\n".join(rows))
 
     def eventFilter(self, watched, event):

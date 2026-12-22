@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
+
+import pytest
 
 from silverestimate.security.credential_store import CredentialStoreError
 from silverestimate.services.password_change_service import (
@@ -100,6 +103,28 @@ def test_validation_failure_names_the_field_without_mutating_credentials() -> No
     }
 
 
+@pytest.mark.parametrize(
+    ("field", "confirm"),
+    [
+        ("new_main_password", "confirm_main_password"),
+        ("new_recovery_password", "confirm_recovery_password"),
+    ],
+)
+@pytest.mark.parametrize("password", ["", "seven77"])
+def test_short_passwords_are_refused_like_at_first_setup(
+    field, confirm, password
+) -> None:
+    harness = _PasswordHarness()
+    request = replace(_valid_request(), **{field: password, confirm: password})
+
+    result = PasswordChangeService(harness.actions()).change_passwords(request)
+
+    assert result.status is PasswordChangeStatus.VALIDATION_FAILED
+    assert result.focus_field == field
+    assert "at least 8 characters" in result.message
+    assert harness.database_passwords == []
+
+
 def test_database_rollback_clears_transitional_credentials() -> None:
     harness = _PasswordHarness(database_status="ROLLED_BACK")
     service = PasswordChangeService(harness.actions())
@@ -139,3 +164,35 @@ def test_uncertain_database_outcome_keeps_recovery_credentials():
     assert harness.credentials["recovery_main"] == "hash-old-main"
     assert harness.credentials["pending_backup"] == "hash-new-recovery"
     assert harness.credentials["recovery_backup"] == "hash-old-recovery"
+
+
+def test_an_unfinished_change_blocks_another_until_the_next_sign_in():
+    """The database may already need the pending password, so it must survive."""
+    harness = _PasswordHarness()
+    actions = harness.actions()
+
+    def refuse_main(kind, value):
+        if kind == "main":
+            raise CredentialStoreError("Injected")
+        harness.credentials[kind] = value
+
+    first = PasswordChangeService(
+        replace(actions, set_credential=refuse_main)
+    ).change_passwords(_valid_request())
+    assert first.status is PasswordChangeStatus.FAILED
+    assert "opens with the new main password" in first.message
+    left = dict(harness.credentials)
+    assert left["pending_main"] == "hash-new-main"
+
+    again = PasswordChangeService(actions).change_passwords(
+        replace(
+            _valid_request(),
+            new_main_password="third-main",
+            confirm_main_password="third-main",
+        )
+    )
+
+    assert again.status is PasswordChangeStatus.FAILED
+    assert "earlier password change is not finished" in again.message
+    assert harness.credentials == left
+    assert harness.database_passwords == ["new-main"]

@@ -23,18 +23,17 @@ def db():
 
 
 def _save(db, voucher="1", **item_changes):
-    return (
-        EstimatesRepository(db)
-        .save_estimate_atomic(
-            voucher,
-            "2026-09-05",
-            75,
-            [regular_item(**item_changes)],
-            [],
-            estimate_totals(note="Original"),
-        )
-        .success
-    )
+    """Save the estimate, as its open entry when it is already saved."""
+    repository = EstimatesRepository(db)
+    return repository.save_estimate_atomic(
+        voucher,
+        "2026-09-05",
+        75,
+        [regular_item(**item_changes)],
+        [],
+        estimate_totals(note="Original"),
+        original_voucher_no=voucher if repository.estimate_exists(voucher) else None,
+    ).success
 
 
 def _snapshot(db):
@@ -120,6 +119,7 @@ def test_nonfinite_header_does_not_change_saved_estimate(db, field):
             [regular_item()],
             [],
             estimate_totals(**{field: float("nan")}),
+            original_voucher_no="1",
         )
         .success
     )
@@ -227,17 +227,15 @@ def test_reference_guard_protects_legacy_lowercase_catalog_code(db):
 
 
 @pytest.mark.parametrize("state", ["Assigned", "Issued", "Returned to stock"])
-def test_estimate_deletion_preserves_allocated_bars_and_transfer_history(db, state):
+def test_estimate_deletion_preserves_listed_and_issued_bars(db, state):
     assert _save(db)
     commands = SilverBarCommandRepository(db)
     bar = insert_silver_bar(db, "1", 5, 99.9)
     bar_list = commands.add_bars_to_list([bar], note="Protected").unwrap()
-    if state == "Issued":
-        db.conn.execute(
-            "UPDATE silver_bars SET status = 'Issued' WHERE bar_id = ?", (bar,)
-        )
-        db.conn.commit()
-    elif state == "Returned to stock":
+    if state != "Assigned":
+        commands.issue_printed_list(bar_list.list_id, bar_list.signature).unwrap()
+    if state == "Returned to stock":
+        commands.reactivate_list(bar_list.list_id).unwrap()
         commands.remove_list_bars(bar_list.list_id, [bar]).unwrap()
     before = _snapshot(db)
     assert not EstimatesRepository(db).delete_single_estimate("1")

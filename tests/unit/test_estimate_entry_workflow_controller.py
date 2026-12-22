@@ -5,7 +5,7 @@ import types
 from typing import Any
 
 import pytest
-from PySide6.QtCore import QDate, QObject, Signal
+from PySide6.QtCore import QDate, QModelIndex, QObject, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QDateEdit,
@@ -82,7 +82,7 @@ class _ItemTableStub:
         self._current_row = 0
         self.block_calls: list[bool] = []
         self.deleted_rows: list[int] = []
-        self.current_cells: list[tuple[int, int]] = []
+        self.can_commit = True
         self.replaced_rows: list[Any] = []
         self.text_cells: dict[tuple[int, int], str] = {}
 
@@ -99,8 +99,11 @@ class _ItemTableStub:
         self.deleted_rows.append(row)
         self._row_count -= 1
 
-    def setCurrentCell(self, row: int, col: int) -> None:
-        self.current_cells.append((row, col))
+    def currentIndex(self) -> QModelIndex:
+        return QModelIndex()
+
+    def commit_active_editor(self) -> bool:
+        return self.can_commit
 
     def replace_all_rows(self, rows) -> None:
         self.replaced_rows = list(rows)
@@ -115,11 +118,7 @@ class _ItemTableStub:
 
 class _AdapterStub:
     def __init__(self) -> None:
-        self.refreshed = 0
         self.focus_calls: list[bool] = []
-
-    def refresh_empty_row_type(self) -> None:
-        self.refreshed += 1
 
     def focus_on_empty_row(self, *, update_visuals: bool = False) -> None:
         self.focus_calls.append(update_visuals)
@@ -198,11 +197,14 @@ class _Host(QWidget):
 
         self._adapter = _AdapterStub()
         self.status_calls: list[tuple[str, int]] = []
-        self.focus_calls: list[int] = []
+        self.opened_cells: list[tuple[int, int]] = []
         self.mode_tooltip_updates = 0
         self.mark_unsaved_calls = 0
         self.schedule_totals_calls = 0
-        self.schedule_columns_calls: list[bool] = []
+        self.column_fits: list[bool] = []
+        self._column_fit_timer = types.SimpleNamespace(
+            start=lambda: self.column_fits.append(True)
+        )
         self.clear_rows_calls = 0
         self.add_row_calls = 0
         self.calculate_totals_calls = 0
@@ -236,8 +238,8 @@ class _Host(QWidget):
         del force
         self._unsaved_changes = dirty
 
-    def focus_on_code_column(self, row: int) -> None:
-        self.focus_calls.append(row)
+    def open_cell(self, row: int, column: int) -> None:
+        self.opened_cells.append((row, column))
 
     def clear_all_rows(self) -> None:
         self.clear_rows_calls += 1
@@ -265,16 +267,18 @@ class _Host(QWidget):
     def _schedule_totals_recalc(self) -> None:
         self.schedule_totals_calls += 1
 
-    def _schedule_columns_autofit(self, *, force: bool = False) -> None:
-        self.schedule_columns_calls.append(force)
-
     def grow_columns_to_content(self) -> None:
         pass
 
     def _normalize_wage_type(self, value: object) -> str:
         return "PC" if str(value or "").strip().upper() == "PC" else "WT"
 
+    @property
+    def open_voucher_no(self) -> str | None:
+        return self._active_voucher_no if self._estimate_loaded else None
+
     def set_voucher_number(self, voucher_no: str) -> None:
+        self._active_voucher_no = voucher_no
         self.voucher_edit.setText(voucher_no)
 
 
@@ -287,22 +291,6 @@ def workflow_host(qt_app, monkeypatch):  # noqa: ARG001
     controller = EstimateEntryWorkflowController(host)
     yield host, controller
     host.deleteLater()
-
-
-def test_generate_voucher_delegates_and_resets_loaded_state(workflow_host):
-    host, controller = workflow_host
-    calls = []
-    host.presenter = types.SimpleNamespace(
-        generate_voucher=lambda: calls.append("generate")
-    )
-    host._estimate_loaded = True
-    host.delete_estimate_button.setEnabled(True)
-
-    controller.generate_voucher()
-
-    assert calls == ["generate"]
-    assert host._estimate_loaded is False
-    assert host.delete_estimate_button.isEnabled() is False
 
 
 def test_load_estimate_success_reports_status_and_enables_delete(
@@ -334,7 +322,7 @@ def test_load_estimate_not_found_preserves_current_entry(workflow_host):
 
     assert host._estimate_loaded is False
     assert host.delete_estimate_button.isEnabled() is True
-    assert host.focus_calls == []
+    assert host.opened_cells == []
     # Shown to the user, not only written to a status line nobody sees.
     assert host.notifications[-1] == "No estimate MISS1. Your current entry was kept."
     assert host.notification_levels[-1] == "warning"
@@ -414,7 +402,9 @@ def test_save_estimate_handles_exception(workflow_host, monkeypatch):
     host, controller = workflow_host
     host.voucher_edit.setText("S004")
     controller._capture_snapshot = lambda: EstimateEntrySnapshot((), 0.0)
-    host.presenter = types.SimpleNamespace(save_estimate=lambda payload: None)
+    host.presenter = types.SimpleNamespace(
+        save_estimate=lambda payload: None, estimate_exists=lambda voucher_no: False
+    )
 
     class _ServiceStub:
         def __init__(self, snapshot):
@@ -442,7 +432,9 @@ def test_save_estimate_failure_shows_critical(workflow_host, monkeypatch):
     host, controller = workflow_host
     host.voucher_edit.setText("S002")
     controller._capture_snapshot = lambda: EstimateEntrySnapshot((), 0.0)
-    host.presenter = types.SimpleNamespace(save_estimate=lambda payload: None)
+    host.presenter = types.SimpleNamespace(
+        save_estimate=lambda payload: None, estimate_exists=lambda voucher_no: False
+    )
 
     class _ServiceStub:
         def __init__(self, snapshot):
@@ -475,7 +467,8 @@ def test_delete_current_estimate_success_clears_form(workflow_host, monkeypatch)
         lambda *_: True,
     )
     host, controller = workflow_host
-    host.voucher_edit.setText("DEL1")
+    host.set_voucher_number("DEL1")
+    host._estimate_loaded = True
     host.presenter = types.SimpleNamespace(delete_estimate=lambda voucher_no: True)
     host.clear_calls = []
     controller.clear_form = lambda confirm=False: host.clear_calls.append(confirm)
@@ -492,7 +485,8 @@ def test_delete_current_estimate_failure_shows_warning(workflow_host, monkeypatc
         lambda *_: True,
     )
     host, controller = workflow_host
-    host.voucher_edit.setText("DEL2")
+    host.set_voucher_number("DEL2")
+    host._estimate_loaded = True
     host.presenter = types.SimpleNamespace(delete_estimate=lambda voucher_no: False)
     host.db_manager = types.SimpleNamespace(
         last_error="Estimate has issued silver bars."
@@ -535,7 +529,7 @@ def test_print_estimate_handles_preview_build_exception(workflow_host):
     assert any(args[1] == "Print Error" for args in _MessageBoxStub.critical_calls)
 
 
-def test_clear_form_resets_modes_and_focuses_first_row(workflow_host, monkeypatch):
+def test_clear_form_resets_modes_and_focuses_first_row(workflow_host):
     host, controller = workflow_host
     host.voucher_edit.setText("OLD")
     host.note_edit.setText("old note")
@@ -547,9 +541,6 @@ def test_clear_form_resets_modes_and_focuses_first_row(workflow_host, monkeypatc
     host.presenter = types.SimpleNamespace(
         generate_voucher=lambda: host.status_calls.append(("generated", 0))
     )
-    monkeypatch.setattr(workflow_module.QTimer, "singleShot", lambda _ms, fn: fn())
-    host.toggle_return_mode = lambda: setattr(host, "return_mode", False)
-    host.toggle_silver_bar_mode = lambda: setattr(host, "silver_bar_mode", False)
 
     controller.clear_form(confirm=False)
 
@@ -561,7 +552,8 @@ def test_clear_form_resets_modes_and_focuses_first_row(workflow_host, monkeypatc
     assert host.clear_rows_calls == 1
     assert host.add_row_calls == 1
     assert host.calculate_totals_calls == 1
-    assert host.focus_calls[-1] == 0
+    assert host.opened_cells[-1] == (0, workflow_module.COL_CODE)
+    assert not host.return_mode and not host.silver_bar_mode
     assert host._unsaved_changes is False
 
 
@@ -598,34 +590,28 @@ def test_toggle_modes_updates_indicator(workflow_host):
     controller.toggle_silver_bar_mode()
     assert host.return_mode is False
     assert host.mode_indicator_label.text() == "Mode: Silver Bars"
-    assert host._adapter.refreshed == 2
     assert host._adapter.focus_calls == [True, True]
 
 
-def test_delete_current_row_updates_totals_and_focus(workflow_host, monkeypatch):
+def test_delete_current_row_updates_totals_and_focus(workflow_host):
     host, controller = workflow_host
     host.item_table._current_row = 1
     host.item_table._row_count = 3
-    monkeypatch.setattr(workflow_module.QTimer, "singleShot", lambda _ms, fn: fn())
-    host._totals_incremental_is_active = lambda: False
 
     controller.delete_current_row()
 
     assert host.item_table.deleted_rows == [1]
     assert host.calculate_totals_calls == 1
     assert host.mark_unsaved_calls == 1
-    assert host.item_table.current_cells[-1] == (1, workflow_module.COL_CODE)
+    assert host.opened_cells[-1] == (1, workflow_module.COL_CODE)
 
 
-def test_delete_current_row_clears_the_only_row_without_asking(
-    workflow_host, monkeypatch
-):
+def test_delete_current_row_clears_the_only_row_without_asking(workflow_host):
     host, controller = workflow_host
     only = EstimateEntryRowState(code="RING001", gross=5.0)
     host.item_table._current_row = 0
     host.item_table._row_count = 1
     host.item_table.get_all_rows = lambda: (only,)
-    monkeypatch.setattr(workflow_module.QTimer, "singleShot", lambda _ms, fn: fn())
     questions_before = len(_MessageBoxStub.question_calls)
     warnings_before = len(_MessageBoxStub.warning_calls)
 
@@ -675,6 +661,7 @@ def test_prompt_item_selection_and_open_history_dialog(workflow_host, monkeypatc
             self.main_window_ref = main_window_ref
             self.parent = parent
             self.selected_voucher = "H001"
+            self.deleted_vouchers = set()
 
         def exec(self):
             return workflow_module.QDialog.DialogCode.Accepted
@@ -765,7 +752,7 @@ def test_apply_loaded_estimate_preserves_saved_codes_and_pieces(workflow_host):
     assert host.voucher_edit.text() == "L001"
     assert host.add_row_calls == 1
     assert host.calculate_totals_calls == 1
-    assert host.schedule_columns_calls == [True]
+    assert host.column_fits == [True]
     assert len(host.item_table.replaced_rows) == 2
     assert host.item_table.replaced_rows[0].code == "pc01"
     assert host.item_table.replaced_rows[0].pieces == 0
@@ -821,7 +808,7 @@ def test_capture_snapshot_copies_widget_state(workflow_host):
     assert snapshot.last_balance_amount == pytest.approx(70.0)
 
 
-def test_build_current_estimate_preview_data_reports_skipped_rows(
+def test_build_current_estimate_preview_data_uses_the_entry_on_screen(
     workflow_host, monkeypatch
 ):
     host, controller = workflow_host
@@ -836,7 +823,7 @@ def test_build_current_estimate_preview_data_reports_skipped_rows(
     controller._capture_snapshot = lambda: EstimateEntrySnapshot((), 0.0)
 
     class _Preparation:
-        skipped_rows = [2, 4]
+        row_errors: dict[int, str] = {}
         payload = types.SimpleNamespace(
             silver_rate=90.0,
             note="preview note",
@@ -877,8 +864,6 @@ def test_build_current_estimate_preview_data_reports_skipped_rows(
 
     preview = controller._build_current_estimate_preview_data("PX01")
 
-    assert host.notifications[-1] == "Left out of the preview, rows with errors: 2, 4"
-    assert host.notification_levels[-1] == "warning"
     assert preview["header"]["voucher_no"] == "PX01"
     assert preview["header"]["note"] == "preview note"
     assert preview["items"][0]["item_code"] == "REG001"

@@ -35,6 +35,9 @@ from .modern_print_primitives import (
     ModernPrintStyle as _PaintStyle,
 )
 from .modern_print_primitives import (
+    PrintLayoutError as _PrintLayoutError,
+)
+from .modern_print_primitives import (
     build_modern_print_style as _build_style,
 )
 from .modern_print_primitives import (
@@ -163,7 +166,9 @@ def _paginate(
 ) -> tuple[_PrintPage, ...]:
     capacity = page_height - _report_header_height(style, has_note=bool(layout.note))
     if capacity <= 0:
-        raise ValueError("The printable page height is too small for an estimate.")
+        raise _PrintLayoutError(
+            "The printable page height is too small for an estimate."
+        )
 
     pages = [_MutablePage()]
     for section in layout.sections:
@@ -171,7 +176,9 @@ def _paginate(
 
     summary_height = _summary_height(layout, style)
     if summary_height > capacity:
-        raise ValueError("The printable page is too small for the estimate summary.")
+        raise _PrintLayoutError(
+            "The printable page is too small for the estimate summary."
+        )
     current = _place_summary(pages, style, capacity, summary_height)
     current.include_summary = True
     current.used_height += summary_height
@@ -215,7 +222,9 @@ def _paginate_section(
             if page.used_height:
                 _new_page(pages)
                 continue
-            raise ValueError(f"The printable page is too small for {section.title}.")
+            raise _PrintLayoutError(
+                f"The printable page is too small for {section.title}."
+            )
 
         fragment = _SectionFragment(
             section=section,
@@ -316,7 +325,8 @@ def _move_last_rows_to_summary_page(
             fragment,
             rows=moved_rows,
             include_total=True,
-            continued=True,
+            # A section moved whole starts here; it does not continue.
+            continued=bool(remaining_rows) or fragment.continued,
         )
     )
     summary_page.used_height += fixed_height + move_count * style.row_height

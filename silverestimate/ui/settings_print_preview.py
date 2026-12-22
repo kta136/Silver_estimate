@@ -17,6 +17,7 @@ class SettingsPrintPreview(QLabel):
         self.setMinimumSize(280, 280)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setWordWrap(True)
         self.setStyleSheet(
             "background: #eef0f2; border: 1px solid #d9dde2; padding: 12px;"
         )
@@ -75,6 +76,8 @@ class SettingsPrintPreview(QLabel):
             )
             self._fit()
         except (RuntimeError, ValueError) as exc:
+            # Without this the old page comes back over the message on a resize.
+            self._image = QPixmap()
             self.setText(str(exc))
 
     def resizeEvent(self, event):

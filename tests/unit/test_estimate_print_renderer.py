@@ -5,6 +5,9 @@ from __future__ import annotations
 from copy import deepcopy
 from pathlib import Path
 
+from PySide6.QtGui import QFont
+from PySide6.QtPrintSupport import QPrinter
+
 from silverestimate.ui import estimate_print_renderer as renderer_module
 from silverestimate.ui.estimate_print_document import EstimatePrintDocument
 from silverestimate.ui.estimate_print_layout import REGULAR_COLUMNS
@@ -12,7 +15,10 @@ from silverestimate.ui.estimate_print_renderer import (
     EstimatePrintRenderer,
     _section_gap_height,
 )
-from silverestimate.ui.modern_print_primitives import column_divider_positions
+from silverestimate.ui.modern_print_primitives import (
+    build_modern_print_style,
+    column_divider_positions,
+)
 from tests.factories import multi_section_print_estimate
 
 
@@ -235,3 +241,31 @@ def test_grand_total_rounds_like_the_estimate_screen() -> None:
     metrics = {metric.label: metric.value for metric in layout.final_metrics}
     assert metrics["Total Lbr Amt (₹)"] == "5,000"
     assert metrics["GRAND TOTAL (₹)"] == "5,000"
+
+
+def test_a_section_says_continued_only_after_an_earlier_page_showed_it(qt_app) -> None:
+    del qt_app
+    data = deepcopy(multi_section_print_estimate())
+    data["items"][:1] = [deepcopy(data["items"][0]) for _ in range(12)]
+    layout = EstimatePrintRenderer().build_modern_layout(
+        EstimatePrintDocument.from_mapping(data)
+    )
+    printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+    printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+    style = build_modern_print_style(QFont("Arial", 8), printer)
+    row = style.row_height
+    moved_whole = 0
+
+    # Every page height from about a dozen rows to the whole estimate.
+    for step in range(120):
+        pages = renderer_module._paginate(layout, style, row * (14 + step * 0.25))
+        seen: set[str] = set()
+        for page in pages:
+            for fragment in page.fragments:
+                title = fragment.section.title
+                assert fragment.continued is (title in seen), (step, title)
+                seen.add(title)
+        last = pages[-1].fragments
+        moved_whole += len(pages) > 1 and len(last) == 1 and not last[0].continued
+
+    assert moved_whole, "no height moved a whole section beside the summary"

@@ -15,7 +15,6 @@ from silverestimate.ui.estimate_entry_table_controller import (
 from silverestimate.ui.estimate_entry_totals_controller import (
     EstimateEntryTotalsController,
 )
-from silverestimate.ui.inline_status import InlineStatusController
 
 
 @pytest.mark.parametrize(
@@ -23,7 +22,6 @@ from silverestimate.ui.inline_status import InlineStatusController
     [
         EstimateTableAdapter._qt_object_available,
         EstimateEntryTableController._qt_object_available,
-        InlineStatusController._qt_object_available,
     ],
 )
 def test_qt_object_availability_distinguishes_none_live_and_deleted_wrappers(
@@ -58,20 +56,18 @@ def test_table_controller_rejects_deleted_table_wrapper(qt_app):
     delete(table)
 
     assert controller._is_table_valid() is False
-    controller._safe_edit_item(0, 0)
+    assert controller.open_cell(0, 0) is False
 
 
 def test_layout_operations_ignore_deleted_table_wrapper(qt_app):
     table = QTableView()
     host = SimpleNamespace(
         item_table=table,
-        _auto_fit_columns_by_content=False,
-        _column_autofit_mode="explicit",
     )
     controller = EstimateEntryLayoutController(host)
     delete(table)
 
-    controller._apply_non_autofit_column_layout()
+    controller._apply_column_layout()
     controller._ensure_column_can_fit_content(0)
-    controller._schedule_columns_autofit(force=True)
+    controller.fit_columns()
     controller._auto_stretch_item_name()

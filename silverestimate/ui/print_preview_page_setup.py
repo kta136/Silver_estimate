@@ -5,7 +5,12 @@ from __future__ import annotations
 import logging
 
 from PySide6.QtGui import QAction, QPageLayout
-from PySide6.QtPrintSupport import QPageSetupDialog, QPrintDialog, QPrinter
+from PySide6.QtPrintSupport import (
+    QAbstractPrintDialog,
+    QPageSetupDialog,
+    QPrintDialog,
+    QPrinter,
+)
 from PySide6.QtWidgets import QDialog, QMenu, QSizePolicy
 
 from .icons import get_icon
@@ -66,26 +71,44 @@ class PrintPreviewPageSetupController:
         # Sized by the style to its longest entry and the drop-down arrow; a
         # fixed 94 px cut the word to "Landscap".
         combo.setSizeAdjustPolicy(combo.SizeAdjustPolicy.AdjustToContents)
-        current = self._printer.pageLayout().orientation()
-        index = combo.findData(current)
-        combo.setCurrentIndex(index if index >= 0 else 0)
+
+        def show_current_orientation() -> None:
+            index = combo.findData(self._printer.pageLayout().orientation())
+            combo.blockSignals(True)
+            combo.setCurrentIndex(max(0, index))
+            combo.blockSignals(False)
+
+        show_current_orientation()
+        # Printer Setup and Page Setup can turn the page too.
+        preview.preview_widget.previewChanged.connect(show_current_orientation)
         combo.currentIndexChanged.connect(
             lambda: self.set_orientation(preview, combo.currentData())
         )
         return combo
 
     def choose_printer(self, preview: PrintPreviewDialog) -> bool:
+        before = self._printer.pageLayout()
         dialog = QPrintDialog(self._printer, preview)
+        # Reports are always printed whole, so a page range would be ignored.
+        dialog.setOption(QAbstractPrintDialog.PrintDialogOption.PrintPageRange, False)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return False
         self._preferences.remember_selected_printer(self._printer)
+        # This dialog has no margins: a change there is the printer's minimum.
+        self._preferences.remember_page_layout_changes(
+            before, self._printer.pageLayout(), include_margins=False
+        )
         preview.preview_widget.updatePreview()
         return True
 
     def open_page_setup(self, preview: PrintPreviewDialog) -> bool:
+        before = self._printer.pageLayout()
         dialog = QPageSetupDialog(self._printer, preview)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return False
+        self._preferences.remember_page_layout_changes(
+            before, self._printer.pageLayout()
+        )
         preview.preview_widget.updatePreview()
         return True
 
@@ -94,11 +117,15 @@ class PrintPreviewPageSetupController:
         preview: PrintPreviewDialog,
         orientation: QPageLayout.Orientation,
     ) -> bool:
+        before = self._printer.pageLayout()
         try:
             self._printer.setPageOrientation(orientation)
         except Exception as exc:
             LOGGER.debug("Failed to set preview orientation: %s", exc)
             return False
+        self._preferences.remember_page_layout_changes(
+            before, self._printer.pageLayout(), include_margins=False
+        )
         preview.preview_widget.updatePreview()
         return True
 

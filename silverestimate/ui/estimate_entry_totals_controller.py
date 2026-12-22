@@ -1,4 +1,4 @@
-"""Totals and row-calculation controller for estimate entry."""
+"""Totals controller for estimate entry."""
 
 from __future__ import annotations
 
@@ -9,88 +9,17 @@ from shiboken6 import isValid
 
 from silverestimate.domain.estimate_entry import EstimateEntryRowState
 from silverestimate.domain.estimate_models import EstimateLineCategory, TotalsResult
-from silverestimate.services.estimate_calculator import (
-    compute_fine_weight,
-    compute_net_weight,
-    compute_totals,
-    compute_wage_amount,
-)
-
-from .estimate_entry_logic.constants import (
-    COL_FINE_WT,
-    COL_GROSS,
-    COL_NET_WT,
-    COL_PIECES,
-    COL_POLY,
-    COL_PURITY,
-    COL_WAGE_AMT,
-    COL_WAGE_RATE,
-)
+from silverestimate.services.estimate_calculator import compute_totals
 
 if TYPE_CHECKING:
     from .estimate_entry import EstimateEntryWidget
 
 
 class EstimateEntryTotalsController:
-    """Own row recalculation and estimate totals."""
+    """Own the estimate totals."""
 
     def __init__(self, host: EstimateEntryWidget) -> None:
         self.host = host
-
-    def calculate_net_weight(self):
-        self._recompute_row_derived_values(self.host.current_row)
-
-    def _row_wage_type(self, row: int) -> str:
-        table = getattr(self.host, "item_table", None)
-        if table is None:
-            return "WT"
-        model = table.get_model() if hasattr(table, "get_model") else table.model()
-        if model is None:
-            return "WT"
-        try:
-            get_row = getattr(model, "get_row", None)
-            if callable(get_row):
-                row_state = get_row(row)
-                if row_state is not None:
-                    wage_type = getattr(row_state, "wage_type", "WT")
-                    return (
-                        "PC" if str(wage_type or "").strip().upper() == "PC" else "WT"
-                    )
-        except AttributeError, TypeError, RuntimeError, ValueError:
-            pass
-        return "WT"
-
-    def _recompute_row_derived_values(self, row: int, *, schedule_totals: bool = True):
-        if row is None or row < 0:
-            return
-        if row >= self.host.item_table.rowCount():
-            return
-        try:
-            gross = self.host.table_controller._get_cell_float(row, COL_GROSS)
-            poly = self.host.table_controller._get_cell_float(row, COL_POLY)
-            net = compute_net_weight(gross, poly)
-            purity = self.host.table_controller._get_cell_float(row, COL_PURITY)
-            fine = compute_fine_weight(net, purity)
-            wage_rate = self.host.table_controller._get_cell_float(row, COL_WAGE_RATE)
-            pieces = self.host.table_controller._get_cell_int(row, COL_PIECES)
-            wage_basis = self._row_wage_type(row)
-            wage = compute_wage_amount(
-                wage_basis,
-                net_weight=net,
-                wage_rate=wage_rate,
-                pieces=pieces,
-            )
-
-            self.host.item_table.set_cell_value(row, COL_NET_WT, net)
-            self.host.item_table.set_cell_value(row, COL_FINE_WT, fine)
-            self.host.item_table.set_cell_value(row, COL_WAGE_AMT, wage)
-
-            if schedule_totals:
-                self.calculate_totals()
-        except (AttributeError, TypeError, ValueError) as exc:
-            self.host.logger.warning(
-                "Failed to recompute row %s derived values: %s", row, exc, exc_info=True
-            )
 
     def _schedule_totals_recalc(self, delay_ms: int | None = None) -> None:
         timer = getattr(self.host, "_totals_timer", None)

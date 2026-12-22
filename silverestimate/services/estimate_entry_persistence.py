@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Dict, Iterable, List
 
 from silverestimate.domain.estimate_entry import (
@@ -24,17 +24,16 @@ class SavePreparation:
     """Container for save payload and any row-level validation issues."""
 
     payload: SavePayload
-    skipped_rows: List[int]
     row_errors: Dict[int, str]
 
 
 class SaveValidationError(ValueError):
     """Validation failure retaining row locations for the entry screen."""
 
-    def __init__(self, row_errors: Dict[int, str]) -> None:
+    def __init__(self, row_errors: Dict[int, str], *, action: str = "saving") -> None:
         self.row_errors = row_errors
         detail = "\n".join(f"Row {row}: {error}" for row, error in row_errors.items())
-        super().__init__(f"Correct the invalid rows before saving.\n{detail}")
+        super().__init__(f"Correct the invalid rows before {action}.\n{detail}")
 
 
 class EstimateEntryPersistenceService:
@@ -57,7 +56,6 @@ class EstimateEntryPersistenceService:
         rows = self._snapshot.rows
         save_items: List[SaveItem] = []
         accepted_rows: List[EstimateEntryRowState] = []
-        skipped_rows: List[int] = []
         row_errors: Dict[int, str] = {}
 
         for idx, row in enumerate(rows):
@@ -67,7 +65,6 @@ class EstimateEntryPersistenceService:
             try:
                 save_item = self._row_to_save_item(row, row_number)
             except ValueError as exc:
-                skipped_rows.append(row_number)
                 row_errors[row_number] = str(exc)
                 continue
             save_items.append(save_item)
@@ -125,7 +122,6 @@ class EstimateEntryPersistenceService:
 
         return SavePreparation(
             payload=payload,
-            skipped_rows=skipped_rows,
             row_errors=row_errors,
         )
 
@@ -136,6 +132,8 @@ class EstimateEntryPersistenceService:
         date: str,
         note: str,
         save: Callable[[SavePayload], SaveOutcome],
+        original_voucher_no: str | None = None,
+        draft_token: str | None = None,
     ) -> tuple[SaveOutcome, SavePreparation]:
         """Validate the snapshot, call ``save`` once, and return what happened."""
         preparation = self.prepare_save_payload(
@@ -152,7 +150,13 @@ class EstimateEntryPersistenceService:
                     for row, error in preparation.row_errors.items()
                 ),
             ), preparation
-        outcome = save(preparation.payload)
+        outcome = save(
+            replace(
+                preparation.payload,
+                original_voucher_no=original_voucher_no,
+                draft_token=draft_token,
+            )
+        )
         return outcome, preparation
 
     # ------------------------------------------------------------------ #

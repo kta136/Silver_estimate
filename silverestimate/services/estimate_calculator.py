@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Iterable
 
+from silverestimate.domain.estimate_entry import EstimateEntryRowState
 from silverestimate.domain.estimate_models import (
     CategoryTotals,
     EstimateLine,
@@ -37,6 +39,22 @@ def compute_wage_amount(
     if basis_normalized == "PC":
         return wage_amount(pieces, wage_rate)
     return wage_amount(net_weight, wage_rate)
+
+
+def with_calculated_amounts(row: EstimateEntryRowState) -> EstimateEntryRowState:
+    """Return the row with net, fine and labour derived from its typed values."""
+    net = compute_net_weight(row.gross, row.poly)
+    return replace(
+        row,
+        net_weight=net,
+        fine_weight=compute_fine_weight(net, row.purity),
+        wage_amount=compute_wage_amount(
+            row.wage_type,
+            net_weight=net,
+            wage_rate=row.wage_rate,
+            pieces=row.pieces,
+        ),
+    )
 
 
 def compute_category_totals(

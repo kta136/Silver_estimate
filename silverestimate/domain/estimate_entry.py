@@ -88,6 +88,10 @@ class SavePayload:
     regular_items: Sequence[SaveItem]
     return_items: Sequence[SaveItem]
     totals: Mapping[str, object]
+    # The number the estimate was opened under; None for a new estimate.
+    original_voucher_no: str | None = None
+    # The entry's own recovery copy, removed by the same transaction.
+    draft_token: str | None = None
 
 
 @dataclass(frozen=True)

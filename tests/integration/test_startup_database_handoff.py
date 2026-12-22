@@ -69,7 +69,7 @@ def test_changed_files_reject_handoff_until_full_validation_again(
     elif changed_file == "wal":
         Path(f"{path}-wal").write_bytes(b"changed")
     else:
-        path.with_suffix(".restore.json").write_text("{}")
+        path.with_suffix(".rekey.json").write_text("{}")
     with pytest.raises(StorageMetadataError, match="changed during startup"):
         prepared.attach_prepared_connection()
     assert prepared.conn is None

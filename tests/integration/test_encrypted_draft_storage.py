@@ -75,36 +75,74 @@ def test_failed_update_preserves_old_copy_and_connection_policy(db):
     assert db.conn.execute("PRAGMA busy_timeout").fetchone()[0] == timeout
 
 
-def test_recovery_ownership_prevents_accidental_overwrite_or_deletion(db):
+def test_an_undecided_copy_is_neither_replaced_nor_in_the_way(db):
     repository = db.draft_repository
     assert repository.write("first", "1", "original", expected_token=None)
-    assert not repository.write("second", "2", "replacement", expected_token=None)
     assert not repository.delete("second")
-    assert repository.load().payload == "original"
+    assert repository.write("second", "2", "typed now", expected_token=None)
+    assert repository.load().payload == "typed now"
+    assert repository.load(exclude="second").payload == "original"
 
 
-def test_estimate_save_clears_matching_draft_atomically(db):
+def _save(db, voucher="1", *, draft_token=None):
+    return db.save_estimate_atomic(
+        voucher,
+        "2026-09-06",
+        75,
+        [regular_item()],
+        [],
+        estimate_totals(),
+        draft_token=draft_token,
+    ).success
+
+
+def test_estimate_save_clears_its_own_draft_atomically(db):
     assert db.draft_repository.write("token", "1", "draft", expected_token=None)
     db.conn.execute(
         "CREATE TRIGGER fail_save BEFORE INSERT ON estimates BEGIN SELECT RAISE(ABORT, 'Injected'); END"
     )
-    assert not db.save_estimate_atomic(
-        "1", "2026-09-06", 75, [regular_item()], [], estimate_totals()
-    ).success
+    assert not _save(db, draft_token="token")
     assert db.draft_repository.load().payload == "draft"
     db.conn.execute("DROP TRIGGER fail_save")
-    assert db.save_estimate_atomic(
-        "1", "2026-09-06", 75, [regular_item()], [], estimate_totals()
-    ).success
+    assert _save(db, draft_token="token")
     assert db.draft_repository.load() is None
 
 
-def test_other_voucher_save_keeps_the_recovery_copy(db):
-    assert db.draft_repository.write("token", "OTHER", "draft", expected_token=None)
-    assert db.save_estimate_atomic(
-        "1", "2026-09-06", 75, [regular_item()], [], estimate_totals()
-    ).success
+@pytest.mark.parametrize("voucher", ["1", "OTHER"])
+def test_saving_another_entry_keeps_the_recovery_copy(db, voucher):
+    """A shared voucher number is not ownership; only the token is."""
+    assert db.draft_repository.write("token", voucher, "draft", expected_token=None)
+    assert _save(db)
     assert db.draft_repository.load().payload == "draft"
+
+
+def test_a_copy_kept_for_later_frees_the_slot_and_can_be_taken_back(db):
+    repository = db.draft_repository
+    assert repository.write("older", "1", "first", expected_token=None)
+    assert repository.keep("older")
+    assert repository.write("newer", "1", "second", expected_token=None)
+    assert repository.load().token == "newer"
+    assert repository.load(exclude="newer").payload == "first"
+
+    # Taking a copy back sets aside the one it takes the place of.
+    assert repository.reclaim("older")
+    assert repository.load().token == "older"
+    assert repository.load(exclude="older").payload == "second"
+    assert repository.delete("newer")
+    assert repository.write("older", "1", "continued", expected_token="older")
+    assert repository.load().payload == "continued"
+    assert repository.delete("older")
+    assert repository.load() is None
+
+
+def test_a_kept_copy_can_be_discarded_without_touching_the_open_entry(db):
+    repository = db.draft_repository
+    assert repository.write("older", "1", "first", expected_token=None)
+    assert repository.keep("older")
+    assert repository.write("newer", "2", "second", expected_token=None)
+    assert repository.delete("older")
+    assert repository.load().token == "newer"
+    assert repository.load(exclude="newer") is None
 
 
 def test_backup_rekey_and_restore_preserve_recovery(db, tmp_path):
@@ -117,9 +155,8 @@ def test_backup_rekey_and_restore_preserve_recovery(db, tmp_path):
     assert db.draft_repository.write(
         "token", "1", "later draft", expected_token="token"
     )
-    db.stage_encrypted_restore(backup.path, "password")
     path = db.database_path
-    db.close()
+    db.restore_encrypted_backup(backup.path, "password")
     reopened = DatabaseManager(path, "new-password", device_secret=b"D" * 32)
     try:
         assert reopened.draft_repository.load().payload == "original draft"

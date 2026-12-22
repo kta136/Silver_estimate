@@ -320,7 +320,7 @@ class SilverBarManagementUiBuilder:
             "Show All Bars", h.show_all_available, "Clear the weight filter", "Esc"
         )
         h.find_in_history_button = self.button(
-            "Find in History", h.open_history, "Search every bar", "Ctrl+H"
+            "Find in History", h.find_in_history, "Search every bar for this weight"
         )
         buttons.addWidget(h.show_all_bars_button)
         buttons.addWidget(h.find_in_history_button)

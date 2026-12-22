@@ -51,7 +51,7 @@ def test_purity_above_100_survives_calculation_save_inventory_and_print(
             )
         ]
     )
-    widget.totals_controller._recompute_row_derived_values(0, schedule_totals=False)
+    widget.item_table.recalculate_row(0)
     widget.totals_controller.calculate_totals()
     assert widget.item_table.get_all_rows()[0].fine_weight == 12.55
     assert widget.workflow_controller.save_estimate(continue_editing=True)
@@ -111,7 +111,7 @@ def test_entry_save_inventory_history_and_print_agree(
         ]
     )
     for i in range(4):
-        widget.totals_controller._recompute_row_derived_values(i, schedule_totals=False)
+        widget.item_table.recalculate_row(i)
     widget.last_balance_silver = -0.005
     widget.last_balance_amount = -1.25
     widget.silver_rate_spin.setValue(12.34)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Iterable, Optional, cast
 
 from silverestimate.domain.item_validation import ItemValidationError, validate_item
@@ -15,12 +16,26 @@ if TYPE_CHECKING:
 
 ITEM_CATALOG_COLUMNS = "code, name, tunch, purity, wage_type, wage_rate"
 
+# Items with the term at the start of the code, name or Tunch come before items
+# that only contain it.
+_MATCHES = (
+    r"(code LIKE ? ESCAPE '\' OR name LIKE ? ESCAPE '\' OR tunch LIKE ? ESCAPE '\')"
+)
+_RANK = f"CASE WHEN {_MATCHES} THEN 0 ELSE 1 END"
+
+
+@dataclass(frozen=True)
+class RankedItemCursor(ItemCursor):
+    """A place in search results, where the better matches come first."""
+
+    rank: int = 0
+
 
 def fetch_item_catalog_rows(
     cursor: sqlite3.Cursor,
     search_term: str,
 ) -> list[Any]:
-    """Return item-master rows while preserving current search semantics."""
+    """Return every item that matches, in the order the item master lists them."""
     page = fetch_item_catalog_page(cursor, search_term, limit=5000)
     rows = list(page.items)
     while page.next_cursor is not None:
@@ -43,28 +58,22 @@ def fetch_item_catalog_page(
     include_total: bool = True,
     limit: int = 1000,
 ) -> Page[dict[str, Any], ItemCursor]:
-    """Return one keyset-ordered item-master page and its total match count."""
+    """Return one keyset-ordered item-master page and its total match count.
+
+    A term matches anywhere in the code, name or Tunch, whatever its case.
+    """
     page_size = max(1, min(int(limit), 5000))
     term = (search_term or "").strip()
-    where_sql = "1=1"
+    where_sql, rank_sql = "1=1", "0"
     where_params: list[Any] = []
+    rank_params: list[Any] = []
 
     if term:
-        prefix = f"{term}%"
-        cursor.execute(
-            "SELECT EXISTS(SELECT 1 FROM items "
-            "WHERE code LIKE ? COLLATE NOCASE OR name LIKE ? COLLATE NOCASE OR tunch LIKE ? COLLATE NOCASE)",
-            (prefix, prefix, prefix),
-        )
-        has_prefix = bool(cursor.fetchone()[0])
-        if has_prefix:
-            pattern = prefix
-        elif len(term) >= 2:
-            pattern = f"%{term}%"
-        else:
-            return Page(items=(), total=0, next_cursor=None)
-        where_sql = "(code LIKE ? COLLATE NOCASE OR name LIKE ? COLLATE NOCASE OR tunch LIKE ? COLLATE NOCASE)"
-        where_params.extend((pattern, pattern, pattern))
+        # The characters LIKE treats as wildcards are searched for as typed.
+        literal = "".join(f"\\{char}" if char in "\\%_" else char for char in term)
+        where_sql, rank_sql = _MATCHES, _RANK
+        where_params = [f"%{literal}%"] * 3
+        rank_params = [f"{literal}%"] * 3
 
     total = None
     if include_total:
@@ -72,37 +81,44 @@ def fetch_item_catalog_page(
         count_row = cursor.fetchone()
         total = int(count_row[0]) if count_row else 0
 
-    keyset_sql = ""
-    params = list(where_params)
+    after_sql = "1=1"
+    after_params: list[Any] = []
     if page_cursor is not None:
-        keyset_sql = (
-            " AND (UPPER(code) > ? OR (UPPER(code) = ? AND code > ? COLLATE BINARY))"
+        after_sql = (
+            "(match_rank > ? OR (match_rank = ? AND (UPPER(code) > ? OR "
+            "(UPPER(code) = ? AND code > ? COLLATE BINARY))))"
         )
-        params.extend(
-            (
-                page_cursor.normalized_code,
-                page_cursor.normalized_code,
-                page_cursor.code,
-            )
-        )
-    params.append(page_size + 1)
+        rank = page_cursor.rank if isinstance(page_cursor, RankedItemCursor) else 0
+        after_params = [
+            rank,
+            rank,
+            page_cursor.normalized_code,
+            page_cursor.normalized_code,
+            page_cursor.code,
+        ]
     cursor.execute(
         f"""
-        SELECT {ITEM_CATALOG_COLUMNS}
-        FROM items
-        WHERE {where_sql}{keyset_sql}
-        ORDER BY UPPER(code), code COLLATE BINARY
+        SELECT * FROM (
+            SELECT {ITEM_CATALOG_COLUMNS}, {rank_sql} AS match_rank
+            FROM items
+            WHERE {where_sql}
+        )
+        WHERE {after_sql}
+        ORDER BY match_rank, UPPER(code), code COLLATE BINARY
         LIMIT ?
         """,  # noqa: S608
-        params,
+        [*rank_params, *where_params, *after_params, page_size + 1],
     )
     fetched = [dict(row) for row in cursor.fetchall()]
+    ranks = [int(row.pop("match_rank")) for row in fetched]
     has_more = len(fetched) > page_size
     rows = fetched[:page_size]
     next_cursor = None
     if has_more and rows:
         last_code = str(rows[-1].get("code", "") or "")
-        next_cursor = ItemCursor(last_code.upper(), last_code)
+        next_cursor = RankedItemCursor(
+            last_code.upper(), last_code, ranks[page_size - 1]
+        )
     return Page(items=tuple(rows), total=total, next_cursor=next_cursor)
 
 

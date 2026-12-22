@@ -81,11 +81,15 @@ class ItemMasterWidget(QWidget):
         self.db_manager = db_manager
         self.main_window = main_window  # Store reference
         self.logger = logging.getLogger(__name__)
+        self._closed = False
+        self._best_matches_first = False
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(180)
         self._search_timer.timeout.connect(self.search_items)
         self._item_page_state = PagedLoadState[dict[str, Any], ItemCursor]()
+        # The search the rows on screen belong to; Load More continues it.
+        self._loaded_term = ""
         self._load_runner = LatestRequestRunner(
             _load_item_page,
             self,
@@ -581,10 +585,13 @@ class ItemMasterWidget(QWidget):
             else:
                 self.close()
 
-    def load_items(self, search_term=None, *, append: bool = False):
-        """Load items from the database into the table."""
-        normalized_term = (search_term or "").strip()
+    def load_items(self, *, append: bool = False):
+        """Load the items that match the search box, or the next page of them."""
+        if self._closed:
+            return
         if not append:
+            self._search_timer.stop()
+            self._loaded_term = self.search_edit.text().strip()
             self._item_page_state.reset()
             self.items_model.set_rows([])
             self._item_count_label.setText("Loading…")
@@ -596,7 +603,7 @@ class ItemMasterWidget(QWidget):
         if callable(connection_factory):
             request = _ItemLoadRequest(
                 connection_factory,
-                normalized_term,
+                self._loaded_term,
                 self._item_page_state.cursor,
                 append,
             )
@@ -605,7 +612,7 @@ class ItemMasterWidget(QWidget):
             return
 
         try:
-            page = self._load_items_sync(normalized_term)
+            page = self._load_items_sync(self._loaded_term)
         except Exception as exc:
             QMessageBox.warning(
                 self,
@@ -618,7 +625,7 @@ class ItemMasterWidget(QWidget):
             return
         self._apply_loaded_items(
             page,
-            search_term=normalized_term,
+            search_term=self._loaded_term,
             append=append,
         )
 
@@ -630,11 +637,10 @@ class ItemMasterWidget(QWidget):
 
     def search_items(self):
         """Search for items based on the search term."""
-        search_term = self.search_edit.text().strip()
-        self.load_items(search_term)
+        self.load_items()
 
     def _load_more_items(self) -> None:
-        self.load_items(self.search_edit.text().strip(), append=True)
+        self.load_items(append=True)
 
     def _load_items_sync(self, search_term: str) -> Page[dict[str, Any], ItemCursor]:
         getter = getattr(self.db_manager, "search_items_page", None)
@@ -694,6 +700,7 @@ class ItemMasterWidget(QWidget):
             if append:
                 model.append_rows(cast(list[object], loaded_items))
             else:
+                self._choose_order(bool(search_term))
                 model.set_rows(cast(list[object], loaded_items))
         finally:
             table.blockSignals(False)
@@ -726,7 +733,28 @@ class ItemMasterWidget(QWidget):
             2000,
         )
 
-    def _cancel_active_loads(self) -> None:
+    def _choose_order(self, searching: bool) -> None:
+        """List a search with its best matches first, and the catalog by code.
+
+        A column the user sorted by stays in charge either way.
+        """
+        header = self.items_table.horizontalHeader()
+        by_code = (
+            header.sortIndicatorSection() == 0
+            and header.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
+        )
+        if searching and by_code and not self._best_matches_first:
+            self._best_matches_first = True
+            header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        elif not searching and self._best_matches_first:
+            self._best_matches_first = False
+            if header.sortIndicatorSection() == -1:
+                header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
+
+    def shutdown_workers(self) -> None:
+        """Stop searching for good; safe to call more than once."""
+        self._closed = True
+        self._search_timer.stop()
         self._load_runner.shutdown()
 
     def on_item_selected(self):
@@ -1000,8 +1028,14 @@ class ItemMasterWidget(QWidget):
     def keyPressEvent(self, event):
         """Handle key press events."""
         if event.key() == Qt.Key.Key_Escape:
+            # A search takes the selection away but leaves the form as it was,
+            # and a new item has no selection at all.
             selection_model = self.items_table.selectionModel()
-            if selection_model and selection_model.hasSelection():
+            if (
+                self.code_edit.isReadOnly()
+                or self._form_values() != self._clean_form
+                or (selection_model and selection_model.hasSelection())
+            ):
                 self.clear_form()
             event.accept()
         else:
@@ -1011,5 +1045,5 @@ class ItemMasterWidget(QWidget):
         if not self.confirm_discard_edits():
             event.ignore()
             return
-        self._cancel_active_loads()
+        self.shutdown_workers()
         super().closeEvent(event)

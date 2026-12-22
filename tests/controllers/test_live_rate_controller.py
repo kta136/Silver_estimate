@@ -130,7 +130,7 @@ def test_apply_visibility_settings_hides_rate_widgets_when_disabled():
         settings={"rates/live_enabled": False}, widget=widget
     )
 
-    assert controller.apply_visibility_settings() is False
+    assert controller._apply_visibility() is False
     assert widget.live_rate_value_label.visible is False
     assert widget.live_rate_meta_label.visible is False
     assert widget.refresh_rate_button.visible is False
@@ -138,31 +138,29 @@ def test_apply_visibility_settings_hides_rate_widgets_when_disabled():
     assert widget.live_rate_meta_label.text() == "--:--"
 
 
-def test_initialize_starts_stream_and_schedules_hydration_refresh():
-    scheduled = []
+def test_initialize_fetches_the_rate_once():
     controller, stream, _ = _build_controller(
-        settings={"rates/live_enabled": True, "rates/auto_refresh_enabled": True},
-        widget=_WidgetStub(),
-        single_shot=lambda delay, callback: scheduled.append((delay, callback)),
+        settings={"rates/live_enabled": True}, widget=_WidgetStub()
     )
 
-    controller.initialize(initial_refresh_delay_ms=123)
+    controller.initialize()
 
     assert stream.start_calls == 1
-    assert scheduled[0][0] == 123
+    assert stream.refresh_calls == 0
 
 
-def test_auto_updates_disabled_stops_the_running_stream():
-    controller, stream, _ = _build_controller(
-        settings={"rates/live_enabled": True, "rates/auto_refresh_enabled": False},
-        widget=_WidgetStub(),
-    )
-    controller._stream = stream
+def test_the_rate_follows_the_show_setting_and_ignores_the_removed_one():
+    settings = {"rates/live_enabled": True, "rates/auto_refresh_enabled": False}
+    controller, stream, _ = _build_controller(settings=settings, widget=_WidgetStub())
 
-    controller.apply_timer_settings()
+    controller.apply_settings()
+    controller.apply_settings()
+    assert (stream.start_calls, stream.stop_calls) == (1, 0)
 
+    settings["rates/live_enabled"] = False
+    controller._settings_provider = lambda: _SettingsStub(settings)
+    controller.apply_settings()
     assert stream.stop_calls == 1
-    assert stream.start_calls == 0
     assert stream.deleted is True
     assert controller._stream is None
 
@@ -299,17 +297,62 @@ def test_feed_status_updates_market_label_without_changing_rate():
     assert "Market: Market closed" in widget.live_rate_value_label.tooltip
 
 
-def test_manual_success_reports_updated_status():
-    widget = _WidgetStub()
-    status = []
-    controller, _, _ = _build_controller(
-        settings={"rates/live_enabled": True}, widget=widget, status=status
+def test_only_a_newly_fetched_rate_reports_a_successful_refresh():
+    controller, stream, status = _build_controller(
+        settings={"rates/live_enabled": True}, widget=_WidgetStub()
     )
-    controller._manual_refresh = True
+    controller.initialize()
+    stream.rate_received.emit(_snapshot())
+    controller.refresh_now()
+    status.clear()
 
-    controller._update_display(_snapshot())
+    stream.connection_state_changed.emit("connecting")
+    stream.feed_status_received.emit({"marketState": {"code": "closed"}})
+    stream.rate_received.emit(_snapshot(transport="cache"))
+    assert status == []
 
-    assert status[-1] == ("Live rate updated", 2000, "info")
+    stream.rate_received.emit(_snapshot(transport="https"))
+    assert status == [("Live rate updated", 2000, "info")]
+
+
+def test_a_failed_refresh_says_the_last_rate_is_still_shown():
+    widget = _WidgetStub()
+    controller, stream, status = _build_controller(
+        settings={"rates/live_enabled": True}, widget=widget
+    )
+    controller.initialize()
+    stream.rate_received.emit(_snapshot())
+    shown = widget.live_rate_value_label.text()
+    controller.refresh_now()
+    status.clear()
+
+    stream.stream_error.emit("server error")
+    stream.connection_state_changed.emit("connecting")
+
+    assert status == [
+        (
+            "Live rate not refreshed. Showing the last one received.",
+            3000,
+            "warning",
+        )
+    ]
+    assert widget.live_rate_value_label.text() == shown
+
+
+def test_offline_start_says_so_and_logs_each_problem_once(caplog):
+    widget = _WidgetStub()
+    controller, stream, status = _build_controller(
+        settings={"rates/live_enabled": True}, widget=widget
+    )
+    controller.initialize()
+    with caplog.at_level(logging.WARNING, logger="test.live_rate_controller"):
+        for _ in range(3):
+            stream.stream_error.emit("no network")
+        assert len(caplog.records) == 1
+        stream.rate_received.emit(_snapshot())
+        stream.stream_error.emit("no network")
+    assert len(caplog.records) == 2
+    assert status == []
 
 
 def test_shutdown_stops_the_stream_and_clears_reference():
@@ -349,19 +392,19 @@ def test_visibility_and_initialize_handle_missing_or_faulty_widgets():
     controller, _, _ = _build_controller(
         settings={"rates/live_enabled": True}, widget=widget
     )
-    assert controller.apply_visibility_settings() is True
+    assert controller._apply_visibility() is True
 
 
 def test_stream_start_stop_and_shutdown_failures_are_contained():
     stream = _StreamStub()
     controller, _, _ = _build_controller(
-        settings={"rates/live_enabled": True, "rates/auto_refresh_enabled": True},
+        settings={"rates/live_enabled": True},
         stream=stream,
         widget=_WidgetStub(),
     )
     stream.stop = lambda: (_ for _ in ()).throw(RuntimeError("stop"))
     stream.start = lambda: (_ for _ in ()).throw(RuntimeError("start"))
-    controller.apply_timer_settings()
+    controller.apply_settings()
 
     controller._stream = stream
     controller.shutdown()
@@ -369,13 +412,13 @@ def test_stream_start_stop_and_shutdown_failures_are_contained():
     controller.shutdown()
 
     unavailable, _, _ = _build_controller(
-        settings={"rates/live_enabled": True, "rates/auto_refresh_enabled": True},
+        settings={"rates/live_enabled": True},
         widget=_WidgetStub(),
     )
     unavailable._stream_factory = lambda **_kwargs: (_ for _ in ()).throw(
         RuntimeError("factory")
     )
-    unavailable.apply_timer_settings()
+    unavailable.apply_settings()
     assert unavailable._stream is None
 
 
@@ -384,7 +427,7 @@ def test_refresh_disabled_and_fallback_error_paths():
     controller, stream, status = _build_controller(
         settings={"rates/live_enabled": False}, widget=widget
     )
-    controller.apply_visibility_settings()
+    controller._apply_visibility()
     controller.refresh_now()
     assert stream.refresh_calls == 0
     assert stream.start_calls == 0
@@ -409,12 +452,12 @@ def test_signal_validation_and_display_without_label():
     controller._handle_rate_updated(object())
     assert status[-1] == ("Live rate unavailable", 3000, "warning")
     assert controller._last_error is not None
+    assert controller._manual_refresh is False
 
     controller._handle_feed_status("invalid")
     controller._handle_feed_status({"marketState": {"code": "closed"}})
     controller._handle_connection_state("disconnected")
     controller._update_display(_snapshot())
-    assert controller._manual_refresh is False
 
 
 def test_display_https_without_meta_and_typed_settings_fallback():
@@ -440,18 +483,13 @@ def test_display_https_without_meta_and_typed_settings_fallback():
     assert "Market: closed" in widget.live_rate_value_label.tooltip
     assert "Last transport error: offline" in widget.live_rate_value_label.tooltip
 
-    controller._settings_provider = lambda: _SettingsStub(
-        {
-            "rates/live_enabled": "off",
-            "rates/auto_refresh_enabled": "enabled",
-        }
-    )
-    assert controller._read_settings() == (False, True, 10)
+    controller._settings_provider = lambda: _SettingsStub({"rates/live_enabled": "off"})
+    assert controller._is_enabled() is False
 
     controller._settings_provider = lambda: (_ for _ in ()).throw(
         RuntimeError("settings")
     )
-    assert controller._read_settings() == (True, True, 10)
+    assert controller._is_enabled() is True
 
 
 def test_valid_worker_signal_and_currency_fallback(monkeypatch):

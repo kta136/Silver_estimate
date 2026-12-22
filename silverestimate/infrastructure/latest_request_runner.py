@@ -6,7 +6,7 @@ import threading
 from collections.abc import Callable
 from typing import Generic, TypeVar
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 
 RequestT = TypeVar("RequestT")
 ResultT = TypeVar("ResultT")
@@ -22,11 +22,16 @@ class LatestRequestRunner(QObject, Generic[RequestT, ResultT]):
     The worker thread is persistent for the lifetime of the controller. Submitting a
     new request cancels the active request, replaces any pending request, and prevents
     stale results from reaching the UI.
+
+    ``result``, ``failed`` and ``settled`` are emitted on the runner's own thread, the
+    UI thread, and only while their request is still the latest one.
     """
 
     result = Signal(int, object)
     failed = Signal(int, object)
     settled = Signal(int)
+    # (signal name, generation, value), sent by the worker thread.
+    _finished = Signal(str, int, object)
 
     def __init__(
         self,
@@ -42,6 +47,7 @@ class LatestRequestRunner(QObject, Generic[RequestT, ResultT]):
         self._pending: tuple[int, RequestT] | None = None
         self._active_cancel: threading.Event | None = None
         self._shutdown = False
+        self._finished.connect(self._deliver, Qt.ConnectionType.QueuedConnection)
         self._thread = threading.Thread(
             target=self._run,
             name=name,
@@ -125,12 +131,27 @@ class LatestRequestRunner(QObject, Generic[RequestT, ResultT]):
                         self._active_cancel = None
                     should_emit_settled = self._is_current_locked(generation)
                 if should_emit_settled:
-                    self._emit("settled", generation)
+                    self._emit("settled", generation, None)
 
     def _is_current_locked(self, generation: int) -> bool:
         return not self._shutdown and generation == self._generation
 
-    def _emit(self, signal_name: str, *args: object) -> None:
+    def _deliver(self, signal_name: str, generation: int, value: object) -> None:
+        """Pass a worker's outcome on, unless a newer request replaced it meanwhile.
+
+        The outcome waits in the UI thread's queue, so a request that was the
+        latest when the worker finished may no longer be by the time it arrives.
+        """
+        if not self._is_current(generation):
+            return
+        if signal_name == "result":
+            self.result.emit(generation, value)
+        elif signal_name == "failed":
+            self.failed.emit(generation, value)
+        else:
+            self.settled.emit(generation)
+
+    def _emit(self, signal_name: str, generation: int, value: object) -> None:
         """Emit from the worker thread, tolerating an owner deleted just now.
 
         The worker checks that its request is still wanted and emits a moment
@@ -138,7 +159,7 @@ class LatestRequestRunner(QObject, Generic[RequestT, ResultT]):
         deleted in between; nobody is listening then, so that is not an error.
         """
         try:
-            getattr(self, signal_name).emit(*args)
+            self._finished.emit(signal_name, generation, value)
         except RuntimeError:
             with self._condition:
                 shut_down = self._shutdown

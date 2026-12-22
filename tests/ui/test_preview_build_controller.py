@@ -131,7 +131,9 @@ def test_already_queued_result_cannot_deliver_after_shutdown(previews, qtbot):
     shown, errors = [], []
     start(controller, lambda: (release.wait(3), payload())[1], shown, errors)
     runner = controller._runner
-    runner.result.connect(lambda *a: queued.set(), Qt.ConnectionType.DirectConnection)
+    runner._finished.connect(
+        lambda *a: queued.set(), Qt.ConnectionType.DirectConnection
+    )
     release.set()
     assert queued.wait(2)
     controller.shutdown()

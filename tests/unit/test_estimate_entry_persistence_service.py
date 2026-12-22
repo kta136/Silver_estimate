@@ -101,7 +101,7 @@ def test_prepare_save_payload_aggregates_rows():
         note="hello",
     )
 
-    assert prep.skipped_rows == []
+    assert list(prep.row_errors) == []
     assert prep.row_errors == {}
 
     payload = prep.payload
@@ -151,7 +151,7 @@ def test_prepare_save_payload_skips_invalid_rows():
         note="note",
     )
 
-    assert prep.skipped_rows == [2]
+    assert list(prep.row_errors) == [2]
     assert "cannot be negative" in prep.row_errors[2].lower()
     assert len(prep.payload.items) == 1
     assert prep.payload.items[0].code == "GOOD"
@@ -194,7 +194,7 @@ def test_execute_save_rejects_invalid_row_numbers(field, value):
         voucher_no="1", date="2026-09-05", note="draft", save=presenter.save_estimate
     )
     assert not outcome.success
-    assert prep.skipped_rows == [2]
+    assert list(prep.row_errors) == [2]
     assert "Row 2" in outcome.error_detail
     assert presenter.last_payload is None
 
@@ -220,7 +220,7 @@ def test_populated_row_without_code_cannot_be_silently_dropped():
         voucher_no="1", date="2026-09-05", note="", save=presenter.save_estimate
     )
     assert not outcome.success
-    assert prep.skipped_rows == [2]
+    assert list(prep.row_errors) == [2]
     assert "code" in prep.row_errors[2].lower()
     assert presenter.last_payload is None
 
@@ -277,7 +277,7 @@ def test_execute_save_invokes_presenter():
 
     assert outcome.success is True
     assert presenter.last_payload.voucher_no == "DOIT"
-    assert prep.skipped_rows == []
+    assert list(prep.row_errors) == []
 
 
 def test_build_row_states_from_items_roundtrip():

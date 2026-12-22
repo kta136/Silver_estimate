@@ -181,9 +181,10 @@ without the local device secret, plaintext files, unversioned files, and any
 schema other than v10 fail closed.
 
 Encrypted `.sedbbackup` archives contain a machine-bound SQLCipher database and a
-digested non-secret manifest. Restore and password change use staged
-copy-and-switch activation with journals; encrypted rollback files are removed
-after successful validation.
+digested non-secret manifest. Restore prepares and validates a copy, then replaces
+the live file with one rename and closes the app; it needs no journal. Password
+change uses a journalled copy-and-switch and removes its rollback file after
+successful validation.
 
 ## DDA live-rate path
 
@@ -197,8 +198,11 @@ SSE is primary. A disconnected stream polls current-rates every 10 seconds, sequ
 
 - Ruff enables Bugbear, Simplify, Performance and the Bandit security rules. The complexity rules are off: every large function was exempted, so they checked nothing.
 - Mypy fully checks all modules and applies strict-definition/generic/call rules to domain pagination, async runners, encryption, DDA transports, new repository roles, facades, settings pages, and print specifications.
-- Windows CI runs Ruff, mypy and the complete non-smoke test suite on every
-  push and pull request.
+- Windows CI runs Ruff, mypy, the test suite and the full-startup smoke tests on
+  every push and pull request.
+- `UnhandledErrorReporter` is installed while the application runs. Qt hands an
+  exception that escapes a slot to `sys.excepthook`; the reporter logs it and shows
+  one plain message, at most once a minute for the same place.
 
 ## Extension rules
 

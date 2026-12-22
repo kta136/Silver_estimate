@@ -114,7 +114,7 @@ def destroy_icon_handle(handle: Optional[int], logger=None) -> None:
 
 def hide_console_window(logger=None) -> None:
     """
-    Hide the attached Windows console window if the app was launched via python.exe.
+    Hide this program's own console window if the app was launched via python.exe.
 
     Many users double-click the script or shortcut, which opens an extra console window
     titled "python". Hiding it prevents the phantom window while still allowing developers
@@ -132,10 +132,6 @@ def hide_console_window(logger=None) -> None:
         SW_HIDE = 0
 
         hwnd = kernel32.GetConsoleWindow()
-        if not hwnd:
-            # Fall back to finding by class name if no console handle is attached.
-            hwnd = user32.FindWindowW("ConsoleWindowClass", None)
-
         if hwnd:
             try:
                 user32.ShowWindow(hwnd, SW_HIDE)

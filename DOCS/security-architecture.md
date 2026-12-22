@@ -18,7 +18,8 @@ keeping the value written last, and records that it has done so in the
 `layout@SilverEstimateApp` entry. It repeats the move whenever the bare name
 reappears, which an older version leaves each time it runs.
 Password rotation uses pending and recovery keyring records so interruption can
-be resolved without losing access to the retained old database.
+be resolved without losing access to the retained old database. While a pending
+record exists, another password change is refused until the next sign-in settles it.
 
 `PasswordHashService` uses `argon2-cffi` directly with an explicit Argon2id
 policy: time cost 3, 65,536 KiB memory, parallelism 4, a 16-byte random salt,
@@ -87,16 +88,21 @@ checks. Writer connection transfer across threads remains prohibited.
 
 Storage detection is explicit: a missing file means first run, a plaintext
 SQLite header is rejected, and every existing file must authenticate through
-SQLCipher with the local device-bound key. Current databases use schema 10; schemas 8 and 9 upgrade transactionally on open.
-Older, newer, and unversioned schemas fail closed.
+SQLCipher with the local device-bound key. Only schema 10 opens; older, newer, and unversioned schemas fail closed.
 
 `.sedbbackup` archives contain a machine-bound SQLCipher database and a digested
 non-secret manifest carrying the device-binding fingerprint. Restore rejects a
-foreign PC before validating the historical password and exporting to a
-current-key staged database. A pending journal activates it on restart and rolls
-back on validation failure. Password changes likewise export to a new-key target,
-validate, drain connections, switch atomically, reopen, and only then promote
-keyring hashes; rollback files are removed after successful validation.
+foreign PC, checks the historical password, exports to a current-key copy in a
+working folder beside the database and validates that copy. It then closes every
+connection, confirms the write-ahead log is folded in, and puts the copy in place
+with one rename. A crash or power cut therefore leaves either the old data or the
+restored data, and no journal or pending step. The app closes after a restore.
+The replaced database is kept as `<name>.pre-restore.sqlcipher` until the next
+restore; it is encrypted and opens with the current password.
+
+Password changes export to a new-key target, validate, drain connections, switch
+under a journal, reopen, and only then promote keyring hashes; their rollback
+file is removed after successful validation.
 
 ## Operational controls
 
@@ -155,9 +161,11 @@ recovery copy, when present. Keystrokes since that capture are not included.
 Backup never implicitly commits an existing writer transaction. A unique temporary
 directory on the destination filesystem holds the export and archive; validation and archive flush
 precede atomic destination replacement. Failures before replacement preserve the
-previous archive and remove temporary files. Restore validates and flushes a
-separate candidate before publishing the staged database and ready journal. A
-pending restore cannot be replaced by another attempt; it activates on restart.
+previous archive and remove temporary files. Restore runs in the same exclusive
+maintenance job as a password change, with the main writer released. A failure
+before the final rename leaves the live database and the previous safety copy
+untouched. After a crash the next start clears the working folder; if the rename had
+happened, it first keeps the replaced database as the safety copy.
 
 The data page explains the original-device-secret and historical-main-password
 requirements. A separate archive copy cannot recover a lost device secret.

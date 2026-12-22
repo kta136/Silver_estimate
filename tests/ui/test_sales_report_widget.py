@@ -3,10 +3,17 @@ from decimal import Decimal
 import pytest
 from PySide6.QtCore import QDate, Qt
 
-from silverestimate.domain.sales_report import SalesReportResult, SalesWeights
-from silverestimate.ui.models.sales_report_table_model import format_period
+from silverestimate.domain.sales_report import (
+    SalesReportResult,
+    SalesReportRow,
+    SalesWeights,
+)
+from silverestimate.ui.models.sales_report_table_model import (
+    SalesReportTableModel,
+    format_period,
+)
 from silverestimate.ui.sales_report import WEIGHT_WIDTH, SalesReportWidget
-from tests.factories import regular_item
+from tests.factories import regular_item, silver_bar_item
 from tests.sales_report_support import report_database, save_report_estimate
 
 
@@ -250,3 +257,37 @@ def test_a_wide_screen_gets_wider_margins_not_wider_columns(sales_screen, qtbot)
     assert (wide.left(), wide.right()) == (130, 130)
     assert (header.left(), header.right()) == (130, 130)
     assert widget.table.width() <= 1340
+
+
+def test_a_day_with_only_silver_bars_is_not_called_a_day_without_estimates(
+    sales_screen, qtbot
+):
+    widget, db = sales_screen
+    save_report_estimate(
+        db, "6", "2026-12-01", [silver_bar_item(gross=50, net_wt=50, fine=50)]
+    )
+    widget.date_from.setDate(QDate(2026, 12, 1))
+    widget.date_to.setDate(QDate(2026, 12, 1))
+    widget.refresh_button.click()
+    qtbot.waitUntil(lambda: not widget._loading)
+
+    message = widget._empty_state.text()
+    assert "No saved estimates" not in message
+    assert "Nothing was sold or returned" in message
+    assert "Silver bars are not counted" in message
+
+
+def test_vouchers_sort_by_number():
+    model = SalesReportTableModel()
+    rows = tuple(
+        SalesReportRow(voucher, "2026-10-01", SalesWeights())
+        for voucher in ("9", "10", "B1", "2", "a1", "100")
+    )
+    model.set_report("voucher", rows)
+
+    model.sort(0, Qt.SortOrder.AscendingOrder)
+    assert [row.key for row in model.rows] == ["2", "9", "10", "100", "a1", "B1"]
+
+    # Vouchers of one day follow each other by number as well.
+    model.sort(1, Qt.SortOrder.DescendingOrder)
+    assert [row.key for row in model.rows] == ["B1", "a1", "100", "10", "9", "2"]

@@ -22,6 +22,7 @@ from silverestimate.persistence.database_driver import (
     SQLCIPHER_SALT_BYTES,
     Connection,
     Cursor,
+    DatabaseAuthenticationError,
     DatabaseError,
     DriverIdentity,
     Error,
@@ -38,7 +39,6 @@ from silverestimate.persistence.storage_metadata import (
     KDF_TIME_COST,
     BackupManifest,
     RekeyJournal,
-    RestoreJournal,
     StorageMetadataError,
     read_json,
     sha256_file,
@@ -59,6 +59,7 @@ if TYPE_CHECKING:
 SQLITE_HEADER = b"SQLite format 3\x00"
 BACKUP_FORMAT_VERSION = 2
 JOURNAL_VERSION = 2
+RESTORE_WORK_PREFIX = ".silverestimate-restore-"
 
 StartupFileSignature = tuple[tuple[int, int, int, int] | None, ...]
 
@@ -72,13 +73,11 @@ class StorageFormat(Enum):
 class DatabaseOpenStatus(Enum):
     CREATED = auto()
     OPENED = auto()
-    RESTORE_ACTIVATED = auto()
 
 
 class MaintenanceStatus(Enum):
     SUCCESS = auto()
     ROLLED_BACK = auto()
-    STAGED_RESTART_REQUIRED = auto()
 
 
 @dataclass(frozen=True)
@@ -118,7 +117,6 @@ class DatabaseManager(DatabaseRepositoryFacadeMixin):
         self._path = Path(self.database_path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._rekey_journal = self._path.with_suffix(".rekey.json")
-        self._restore_journal = self._path.with_suffix(".restore.json")
         self._prepared_startup_signature: StartupFileSignature | None = None
 
     def create_maintenance_job(self):
@@ -131,6 +129,11 @@ class DatabaseManager(DatabaseRepositoryFacadeMixin):
     def _open_database(self, password: str) -> None:
         """Run recovery, upgrades and validation on the connection-owning thread."""
         self._recover_missing_live_from_journal()
+        self._finish_restores()
+        # A restore prepared by version 4.10 for its next start is not applied.
+        # Its backup file is untouched and can be restored again.
+        for suffix in (".restore.json", ".restore.staged"):
+            self._path.with_suffix(suffix).unlink(missing_ok=True)
 
         storage_format = self.detect_storage(self._path)
         if storage_format is StorageFormat.PLAINTEXT_SQLITE:
@@ -162,7 +165,6 @@ class DatabaseManager(DatabaseRepositoryFacadeMixin):
 
         self.database_salt = self._read_database_salt(self._path)
         self.key = self._derive_bound_key(password, self.database_salt)
-        self._activate_pending_restore()
         self._resolve_interrupted_rekey(password)
         self._broker = SqlCipherConnectionBroker(
             self._path,
@@ -217,7 +219,6 @@ class DatabaseManager(DatabaseRepositoryFacadeMixin):
             self._path,
             Path(f"{self._path}-wal"),
             self._rekey_journal,
-            self._restore_journal,
         )
         signature: list[tuple[int, int, int, int] | None] = []
         for path in paths:
@@ -467,12 +468,14 @@ class DatabaseManager(DatabaseRepositoryFacadeMixin):
             return False
         tables = (
             "estimate_draft",
+            "kept_drafts",
             "estimate_items",
             "estimates",
             "items",
             "bar_transfers",
             "silver_bars",
             "silver_bar_lists",
+            "bar_list_numbers",
             "schema_version",
         )
         try:
@@ -562,100 +565,145 @@ class DatabaseManager(DatabaseRepositoryFacadeMixin):
                 os.replace(archive_stage, destination_path)
             finally:
                 shutil.rmtree(stage_dir, ignore_errors=True)
+        self.logger.info("Encrypted database backup created: %s", destination_path)
         return MaintenanceOutcome(
             MaintenanceStatus.SUCCESS,
             "Encrypted database backup created and validated",
             str(destination_path),
         )
 
-    def stage_encrypted_restore(
+    def restore_encrypted_backup(
         self, archive_path: str | Path, archive_password: str
     ) -> MaintenanceOutcome:
-        archive_path = Path(archive_path).resolve()
+        """Replace the live data with a backup and leave this session closed.
+
+        Runs as the only session, inside a maintenance job. The backup is checked
+        and re-keyed in a working folder first. The live file then changes in one
+        rename, so after a crash or power cut it is either the old data or the
+        restored data.
+        """
         with self._broker.maintenance():
-            if self._restore_journal.exists():
-                raise StorageMetadataError(
-                    "A restore is already staged. Restart to activate it first."
-                )
-            stage_dir = Path(
-                tempfile.mkdtemp(
-                    prefix=".silverestimate-restore-", dir=self._path.parent
-                )
+            work_dir = Path(
+                tempfile.mkdtemp(prefix=RESTORE_WORK_PREFIX, dir=self._path.parent)
             )
             try:
-                with zipfile.ZipFile(archive_path, "r") as archive:
-                    expected_names = {
-                        "database.sqlcipher",
-                        "manifest.json",
-                        "manifest.sha256",
-                    }
-                    if set(archive.namelist()) != expected_names or len(
-                        archive.namelist()
-                    ) != len(expected_names):
-                        raise StorageMetadataError("Backup archive members are invalid")
-                    archive.extractall(stage_dir)
-                manifest_bytes = (stage_dir / "manifest.json").read_bytes()
-                recorded = (stage_dir / "manifest.sha256").read_text().strip()
-                if not hashlib.sha256(manifest_bytes).hexdigest() == recorded:
-                    raise StorageMetadataError("Backup manifest digest mismatch")
-                manifest = read_json(stage_dir / "manifest.json")
-                if manifest.get("version") != BACKUP_FORMAT_VERSION:
-                    raise StorageMetadataError(
-                        "Portable or unsupported database backups cannot be restored "
-                        "into a machine-bound installation"
-                    )
-                expected_binding = crypto_utils.device_binding_fingerprint(
-                    self._device_secret
+                restored = self._unpack_backup(
+                    Path(archive_path).resolve(), archive_password, work_dir
                 )
-                if manifest.get("device_binding_fingerprint") != expected_binding:
-                    raise StorageMetadataError(
-                        "This database backup belongs to a different PC"
-                    )
-                archived_db = stage_dir / "database.sqlcipher"
-                if sha256_file(archived_db) != manifest.get("database_sha256"):
-                    raise StorageMetadataError("Backup database digest mismatch")
-                backup_salt = self._read_database_salt(archived_db)
-                backup_key = self._derive_bound_key(archive_password, backup_salt)
-                source_broker = SqlCipherConnectionBroker(
-                    archived_db,
-                    backup_key,
-                    database_salt=backup_salt,
-                )
-                source, _ = source_broker.open_writer()
-                staged = stage_dir / "validated.sqlcipher"
-                try:
-                    assert self.database_salt is not None
-                    export_database(
-                        source,
-                        staged,
-                        self.key,
-                        target_salt=self.database_salt,
-                    )
-                finally:
-                    source.close()
-                self._validate_external(staged, self.key, self.database_salt)
-                with staged.open("r+b") as stream:
-                    os.fsync(stream.fileno())
-                published = self._path.with_suffix(".restore.staged")
-                self._remove_database_family(published)
-                os.replace(staged, published)
-                staged = published
-                journal = RestoreJournal(
-                    version=JOURNAL_VERSION,
-                    phase="ready",
-                    staged_path=str(staged),
-                    staged_sha256=sha256_file(staged),
-                    retained_path=str(self._path.with_suffix(".pre-restore.sqlcipher")),
-                )
-                write_journal(self._restore_journal, journal)
+                self._close_connection()
+                self._discard_checkpointed_log()
+                previous = work_dir / "replaced.sqlcipher"
+                shutil.copyfile(self._path, previous)
+                for candidate in (previous, restored):
+                    with candidate.open("r+b") as stream:
+                        os.fsync(stream.fileno())
+                os.replace(restored, self._path)
             finally:
-                shutil.rmtree(stage_dir, ignore_errors=True)
-        return MaintenanceOutcome(
-            MaintenanceStatus.STAGED_RESTART_REQUIRED,
-            "Restore validated and staged; restart Silver Estimate to activate it. "
-            "Any changes saved before that restart will be replaced by the backup.",
-            str(self._path.with_suffix(".restore.staged")),
+                self._finish_restores()
+        replaced = self._path.with_suffix(".pre-restore.sqlcipher")
+        self.logger.info(
+            "Database restored from %s; the replaced data is in %s",
+            archive_path,
+            replaced,
         )
+        return MaintenanceOutcome(
+            MaintenanceStatus.SUCCESS,
+            "The backup was checked and is now in place.",
+            str(replaced),
+        )
+
+    def _finish_restores(self) -> None:
+        """Tidy up after a restore, also one that was cut short.
+
+        The restored file leaves its working folder only by becoming the live
+        database. Once it has, the data it replaced becomes the safety copy. Until
+        then the safety copy of the restore before stays where it is.
+        """
+        finished = False
+        folders = self._path.parent.glob(f"{RESTORE_WORK_PREFIX}*")
+        for work_dir in sorted(
+            folders, key=lambda path: path.stat().st_mtime_ns, reverse=True
+        ):
+            previous = work_dir / "replaced.sqlcipher"
+            swapped = (
+                previous.exists() and not (work_dir / "restored.sqlcipher").exists()
+            )
+            # Newest first: an older folder must not replace a newer safety copy.
+            if swapped and not finished:
+                try:
+                    os.replace(
+                        previous, self._path.with_suffix(".pre-restore.sqlcipher")
+                    )
+                except OSError:
+                    self.logger.exception("The replaced data stays in %s", work_dir)
+                    return
+                finished = True
+            previous.unlink(missing_ok=True)
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def _unpack_backup(
+        self, archive_path: Path, archive_password: str, work_dir: Path
+    ) -> Path:
+        """Check a backup and return a copy that opens with the current password."""
+        expected_names = {"database.sqlcipher", "manifest.json", "manifest.sha256"}
+        try:
+            with zipfile.ZipFile(archive_path, "r") as archive:
+                names = archive.namelist()
+                if set(names) != expected_names or len(names) != len(expected_names):
+                    raise StorageMetadataError("Backup archive members are invalid")
+                archive.extractall(work_dir)
+        except zipfile.BadZipFile as exc:
+            raise StorageMetadataError(
+                "This file is damaged or is not a Silver Estimate backup"
+            ) from exc
+        manifest_bytes = (work_dir / "manifest.json").read_bytes()
+        recorded = (work_dir / "manifest.sha256").read_text().strip()
+        if hashlib.sha256(manifest_bytes).hexdigest() != recorded:
+            raise StorageMetadataError("Backup manifest digest mismatch")
+        manifest = read_json(work_dir / "manifest.json")
+        if manifest.get("version") != BACKUP_FORMAT_VERSION:
+            raise StorageMetadataError(
+                "Portable or unsupported database backups cannot be restored "
+                "into a machine-bound installation"
+            )
+        expected_binding = crypto_utils.device_binding_fingerprint(self._device_secret)
+        if manifest.get("device_binding_fingerprint") != expected_binding:
+            raise StorageMetadataError("This database backup belongs to a different PC")
+        archived_db = work_dir / "database.sqlcipher"
+        if sha256_file(archived_db) != manifest.get("database_sha256"):
+            raise StorageMetadataError("Backup database digest mismatch")
+        backup_salt = self._read_database_salt(archived_db)
+        source_broker = SqlCipherConnectionBroker(
+            archived_db,
+            self._derive_bound_key(archive_password, backup_salt),
+            database_salt=backup_salt,
+        )
+        try:
+            source, _ = source_broker.open_writer()
+        except DatabaseAuthenticationError as exc:
+            raise StorageMetadataError(
+                "This password does not open the backup. Use the main password "
+                "from the day the backup was made."
+            ) from exc
+        restored = work_dir / "restored.sqlcipher"
+        assert self.database_salt is not None
+        try:
+            export_database(source, restored, self.key, target_salt=self.database_salt)
+        finally:
+            source.close()
+        self._validate_external(restored, self.key, self.database_salt)
+        return restored
+
+    def _discard_checkpointed_log(self) -> None:
+        """Refuse to go on while a write-ahead log could be replayed over a new file."""
+        log = Path(f"{self._path}-wal")
+        if log.exists() and log.stat().st_size:
+            raise StorageMetadataError(
+                "The database is still in use. Close Silver Estimate, open it "
+                "again and repeat the restore."
+            )
+        for suffix in ("-wal", "-shm", "-journal"):
+            Path(f"{self._path}{suffix}").unlink(missing_ok=True)
 
     def change_passwords(self, new_password: str) -> MaintenanceOutcome:
         return self._copy_switch_rekey(new_password)
@@ -726,6 +774,7 @@ class DatabaseManager(DatabaseRepositoryFacadeMixin):
                     MaintenanceStatus.ROLLED_BACK,
                     f"Password change failed and the original database was restored: {exc}",
                 )
+        self.logger.info("Database switched to the new password")
         return MaintenanceOutcome(
             MaintenanceStatus.SUCCESS,
             "Database was copied, validated, and switched to the new password",
@@ -750,75 +799,6 @@ class DatabaseManager(DatabaseRepositoryFacadeMixin):
         finally:
             connection.close()
         return identity
-
-    def _activate_pending_restore(self) -> None:
-        if not self._restore_journal.exists():
-            return
-        journal = read_json(self._restore_journal)
-        if (
-            journal.get("version") not in {1, JOURNAL_VERSION}
-            or journal.get("phase") != "ready"
-        ):
-            raise StorageMetadataError("Unsupported interrupted restore journal")
-        staged = self._validated_journal_path(
-            journal,
-            "staged_path",
-            self._path.with_suffix(".restore.staged"),
-        )
-        retained = self._validated_journal_path(
-            journal,
-            "retained_path",
-            self._path.with_suffix(".pre-restore.sqlcipher"),
-        )
-        if not staged.is_file() or sha256_file(staged) != journal.get("staged_sha256"):
-            if self._restore_swap_completed(journal, retained):
-                # A previous start swapped the files but stopped before the
-                # journal was cleared; finish validating the restored file.
-                self._finish_pending_restore(retained)
-                return
-            raise StorageMetadataError("Pending restore target is missing or corrupt")
-        if (
-            self.database_salt is not None
-            and self._read_database_salt(staged) != self.database_salt
-        ):
-            failed = self._path.with_suffix(".restore.failed")
-            self._remove_database_family(failed)
-            os.replace(staged, failed)
-            self._restore_journal.unlink(missing_ok=True)
-            self.logger.error(
-                "Pending restore was quarantined because its database salt is invalid"
-            )
-            return
-        self._remove_database_family(retained)
-        os.replace(self._path, retained)
-        os.replace(staged, self._path)
-        self._finish_pending_restore(retained)
-
-    def _restore_swap_completed(self, journal: dict, retained: Path) -> bool:
-        expected = journal.get("staged_sha256")
-        return (
-            bool(expected)
-            and retained.is_file()
-            and self._path.is_file()
-            and sha256_file(self._path) == expected
-        )
-
-    def _finish_pending_restore(self, retained: Path) -> None:
-        try:
-            self._validate_external(self._path, self.key, self.database_salt)
-        except BaseException as exc:
-            failed = self._path.with_suffix(".restore.failed")
-            self._remove_database_family(failed)
-            if self._path.exists():
-                os.replace(self._path, failed)
-            os.replace(retained, self._path)
-            self._restore_journal.unlink(missing_ok=True)
-            self.logger.error(
-                "Pending restore activation failed and was rolled back: %s", exc
-            )
-            return
-        self._restore_journal.unlink(missing_ok=True)
-        self.open_status = DatabaseOpenStatus.RESTORE_ACTIVATED
 
     def _resolve_interrupted_rekey(self, password: str) -> None:
         if not self._rekey_journal.exists():
@@ -874,14 +854,10 @@ class DatabaseManager(DatabaseRepositoryFacadeMixin):
                     "Interrupted rekey has no recoverable database"
                 )
             os.replace(retained, self._path)
-            return
-        if self._restore_journal.exists():
-            journal = read_json(self._restore_journal)
-            retained = self._validated_journal_path(
-                journal,
-                "retained_path",
-                self._path.with_suffix(".pre-restore.sqlcipher"),
-            )
+        elif self._path.with_suffix(".restore.json").exists():
+            # Version 4.10 stopped between moving the old data away and putting
+            # the restored data in its place.
+            retained = self._path.with_suffix(".pre-restore.sqlcipher")
             if not retained.is_file():
                 raise StorageMetadataError(
                     "Interrupted restore has no recoverable database"

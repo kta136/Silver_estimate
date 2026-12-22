@@ -46,7 +46,9 @@ def _controller(
     logger_module = page_module.application_logger
     monkeypatch.setattr(logger_module, "reconfigure_logging", reconfigure)
     monkeypatch.setattr(
-        logger_module, "cleanup_old_logs", lambda max_age_days: cleanup(max_age_days)
+        logger_module,
+        "cleanup_old_logs",
+        lambda _folder, max_age_days: cleanup(max_age_days),
     )
     monkeypatch.setattr(page_module, "_open_logs_folder", open_logs_folder)
     return SettingsLoggingController(settings)

@@ -47,7 +47,6 @@ def test_typed_settings_normalize_values_and_enforce_ranges() -> None:
             str(SettingsKey.LOGGING_CLEANUP_DAYS): "999",
             str(SettingsKey.PRINT_PREVIEW_ZOOM): "0.05",
             str(SettingsKey.PRINT_DEFAULT_PRINTER): 42,
-            str(SettingsKey.UI_ESTIMATE_TABLE_COLUMN_WIDTHS): (90, 120),
         }
     )
     settings = ApplicationSettings(backend, migrate=False)
@@ -72,7 +71,6 @@ def test_typed_settings_normalize_values_and_enforce_ranges() -> None:
         == 0.25
     )
     assert settings.get_text(SettingsKey.PRINT_DEFAULT_PRINTER) == "42"
-    assert settings.get_list(SettingsKey.UI_ESTIMATE_TABLE_COLUMN_WIDTHS) == [90, 120]
 
 
 def test_future_settings_schema_is_left_untouched() -> None:

@@ -52,6 +52,9 @@ graphify-out/
 .claude/
 .serena/
 
+# Local review notes, kept out of the repository
+/.audit/
+
 # Patch leftovers and OS files
 *.orig
 *.rej

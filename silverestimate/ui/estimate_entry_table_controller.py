@@ -9,10 +9,11 @@ only record of where the user is.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QAbstractItemView, QApplication
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QDialog
 from shiboken6 import isValid
 
 from silverestimate.persistence.errors import StorageError
@@ -26,6 +27,7 @@ from .estimate_entry_logic.constants import (
     COL_CODE,
     COL_PIECES,
 )
+from .item_selection_dialog import ItemSelectionDialog
 
 if TYPE_CHECKING:
     from .estimate_entry import EstimateEntryWidget
@@ -143,12 +145,28 @@ class EstimateEntryTableController:
         if not code:
             self.host.totals_controller.calculate_totals()
             return
-        if self.host.presenter is None:
-            self.host._notify("Items cannot be looked up now.", 4000, level="error")
-            return
         self._just_asked = True
-        if not self.host.presenter.handle_item_code(row, code):
+        if not self.fill_from_code(row, code):
             self._unmatched_code = (row, code)
+
+    def fill_from_code(self, row: int, code: str) -> bool:
+        """Fill the row from the item with this code, or from the one chosen instead.
+
+        A failed lookup raises StorageError: that is not an unknown code.
+        """
+        item = self.host.db_manager.get_item_by_code(code) or self._choose_item(code)
+        if not item:
+            return False
+        self._get_table_adapter().populate_row(row, item)
+        return True
+
+    def _choose_item(self, code: str) -> Mapping[str, object] | None:
+        """Ask which item was meant by a code the catalog does not have."""
+        dialog = ItemSelectionDialog(self.host.db_manager, code, parent=self.host)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        chosen: Mapping[str, object] | None = dialog.get_selected_item()
+        return chosen
 
     def _code_text(self, row: int) -> str:
         return self.host.item_table.get_cell_text(row, COL_CODE).strip().upper()

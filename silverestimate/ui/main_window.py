@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Optional
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QIcon
@@ -19,22 +19,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from silverestimate.infrastructure.main_window_runtime import (
-    MainWindowRuntime,
-    build_main_window_runtime,
-)
 from silverestimate.ui.message_dialogs import ask
 
 if TYPE_CHECKING:
     from silverestimate.controllers.live_rate_controller import LiveRateController
     from silverestimate.persistence.database_manager import DatabaseManager
-    from silverestimate.services.settings_service import SettingsService
     from silverestimate.ui.sales_report import SalesReportWidget
     from silverestimate.ui.silver_bar_management import SilverBarWidget
-
-    MainWindowRuntimeBuilder = Callable[..., MainWindowRuntime]
-else:
-    MainWindowRuntimeBuilder = Callable[..., Any]
 
 
 class MainWindow(QMainWindow):
@@ -45,25 +36,14 @@ class MainWindow(QMainWindow):
         db_manager: DatabaseManager,
         logger=None,
         *,
-        settings_service: Optional["SettingsService"] = None,
-        runtime_builder: MainWindowRuntimeBuilder = build_main_window_runtime,
         defer_runtime: bool = False,
     ):
         super().__init__()
-
-        from silverestimate.infrastructure.application import StartupError
-
-        if db_manager is None:
-            raise StartupError(
-                "Database manager not provided. Cannot start application."
-            )
 
         self.logger = logger or logging.getLogger(__name__)
         self.logger.info("Initializing MainWindow")
 
         self.db: DatabaseManager = db_manager
-        self.settings_service = settings_service
-        self._runtime_builder = runtime_builder
         self._defer_runtime = bool(defer_runtime)
         self._runtime_initialized = False
         self._runtime_initialization_scheduled = False
@@ -95,13 +75,7 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            runtime = self._runtime_builder(
-                main_window=self,
-                db_manager=self.db,
-                logger=self.logger,
-                settings_service=self.settings_service,
-            )
-            self._attach_runtime(runtime)
+            self._build_parts()
             self._initialize_estimate_widget()
             self._remove_loading_page()
             self._runtime_initialized = True
@@ -113,15 +87,16 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._runtime_initialization_failed = True
             self.logger.critical("Failed to initialize widgets: %s", exc, exc_info=True)
-            message = f"Failed to initialize application widgets: {exc}"
             if not self._defer_runtime:
-                from silverestimate.infrastructure.application import StartupError
-
-                raise StartupError(message) from exc
+                raise
             self._loading_label.setText(
                 "The application workspace could not be initialized."
             )
-            QMessageBox.critical(self, "Initialization Error", message)
+            QMessageBox.critical(
+                self,
+                "Initialization Error",
+                f"Failed to initialize application widgets: {exc}",
+            )
             app = QApplication.instance()
             if app is not None:
                 QTimer.singleShot(0, app.quit)
@@ -166,7 +141,7 @@ class MainWindow(QMainWindow):
         from silverestimate.infrastructure.windows_integration import apply_taskbar_icon
         from silverestimate.services.settings_service import SettingsService
 
-        self.settings_service = self.settings_service or SettingsService()
+        self.settings_service = SettingsService()
 
         # Window flags are set before anything below asks for the native window.
         self._merge_menus_into_title_bar()
@@ -284,12 +259,26 @@ class MainWindow(QMainWindow):
             self._runtime_initialization_scheduled = True
             QTimer.singleShot(0, self._initialize_runtime)
 
-    def _attach_runtime(self, runtime: MainWindowRuntime) -> None:
-        self.settings_service = runtime.settings_service
-        self.commands = runtime.commands
-        self.navigation_controller = runtime.navigation_controller
-        self.live_rate_controller = runtime.live_rate_controller
-        self.estimate_widget = runtime.estimate_widget
+    def _build_parts(self) -> None:
+        """Create what the window works with; importing it here keeps start-up quick."""
+        from silverestimate.controllers.live_rate_controller import LiveRateController
+        from silverestimate.controllers.main_commands import MainCommands
+        from silverestimate.controllers.navigation_controller import (
+            NavigationController,
+        )
+        from silverestimate.ui.estimate_entry import EstimateEntryWidget
+
+        self.commands = MainCommands(self, self.db, logger=self.logger)
+        self.navigation_controller = NavigationController(
+            main_window=self, commands=self.commands, logger=self.logger
+        )
+        self.live_rate_controller = LiveRateController(
+            parent=self,
+            widget_getter=lambda: getattr(self, "estimate_widget", None),
+            status_callback=self.show_status_message,
+            logger=self.logger,
+        )
+        self.estimate_widget = EstimateEntryWidget(self.db, self)
 
     def _initialize_estimate_widget(self) -> None:
         self.logger.info("Attaching EstimateEntryWidget")
@@ -365,34 +354,8 @@ class MainWindow(QMainWindow):
     def show_estimate(self):
         return self.navigation_controller.show_estimate()
 
-    def show_item_master(self):
-        return self.navigation_controller.show_item_master()
-
     def show_silver_bars(self):
         return self.navigation_controller.show_silver_bars()
-
-    def delete_all_data(self, *args, **kwargs):
-        del args, kwargs
-        return self.navigation_controller.delete_all_data()
-
-    def delete_all_estimates(self, *args, **kwargs):
-        del args, kwargs
-        return self.navigation_controller.delete_all_estimates()
-
-    def delete_vouchers_by_range(self, *args, **kwargs):
-        return self.navigation_controller.delete_vouchers_by_range()
-
-    def show_silver_bar_history(self):
-        return self.navigation_controller.show_silver_bar_history()
-
-    def show_estimate_history(self):
-        return self.navigation_controller.show_estimate_history()
-
-    def show_sales_report(self):
-        return self.navigation_controller.show_sales_report()
-
-    def show_about(self):
-        return self.navigation_controller.show_about()
 
     def closeEvent(self, event):
         """Handle window close event."""
@@ -404,9 +367,7 @@ class MainWindow(QMainWindow):
         self._stop_background_work()
         self.logger.info("Application closing")
         try:
-            settings_service = self.settings_service
-            if settings_service is not None:
-                settings_service.save_geometry(self)
+            self.settings_service.save_geometry(self)
         except Exception as exc:
             self.logger.debug("Failed to save window geometry: %s", exc)
         controller = self.live_rate_controller
@@ -496,12 +457,6 @@ class MainWindow(QMainWindow):
             dialog.exec()
         finally:
             dialog.deleteLater()
-
-    def show_catalog_restore_dialog(self):
-        return self.commands.restore_item_catalog()
-
-    def show_catalog_backup_dialog(self):
-        return self.commands.create_item_catalog_backup()
 
 
 __all__ = ["MainWindow"]

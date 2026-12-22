@@ -5,11 +5,16 @@ import pytest
 from silverestimate.domain.estimate_entry import (
     EstimateEntryRowState,
     EstimateEntrySnapshot,
+    SaveItem,
+    SavePayload,
 )
 from silverestimate.domain.estimate_models import EstimateLineCategory
-from silverestimate.presenter import SaveItem, SaveOutcome
+from silverestimate.domain.estimate_save import EstimateSaveResult
+from silverestimate.persistence.errors import StorageError
 from silverestimate.services.estimate_entry_persistence import (
     EstimateEntryPersistenceService,
+    load_saved_estimate,
+    store_estimate,
 )
 
 
@@ -43,13 +48,33 @@ def _row(
     )
 
 
-class _PresenterStub:
-    def __init__(self):
-        self.last_payload = None
+class _Database:
+    """The estimate and item calls of the service, answered from memory."""
 
-    def save_estimate(self, payload):
-        self.last_payload = payload
-        return SaveOutcome(success=True, message="Saved")
+    def __init__(self):
+        self.estimate = None
+        self.items = {}
+        self.item_lookups = []
+        self.saves = []
+        self.save_result = EstimateSaveResult()
+        self.save_error = None
+
+    def get_estimate_by_voucher(self, voucher_no):
+        return self.estimate
+
+    def get_items_by_codes(self, codes):
+        self.item_lookups.append(list(codes))
+        return {code: self.items[code] for code in codes if code in self.items}
+
+    def save_estimate_atomic(
+        self, voucher_no, date, silver_rate, regular, returns, totals, **identity
+    ):
+        self.saves.append(
+            {"voucher": voucher_no, "regular": regular, "returns": returns, **identity}
+        )
+        if self.save_error is not None:
+            raise self.save_error
+        return self.save_result
 
 
 def test_prepare_save_payload_aggregates_rows():
@@ -156,13 +181,13 @@ def test_prepare_save_payload_skips_invalid_rows():
     assert len(prep.payload.items) == 1
     assert prep.payload.items[0].code == "GOOD"
     assert prep.payload.totals["net_fine"] == pytest.approx(4.1625)
-    presenter = _PresenterStub()
+    database = _Database()
     outcome, _ = service.execute_save(
-        voucher_no="SKIP", date="2025-10-17", note="note", save=presenter.save_estimate
+        voucher_no="SKIP", date="2025-10-17", note="note", database=database
     )
     assert not outcome.success
     assert "Row 2" in outcome.error_detail
-    assert presenter.last_payload is None
+    assert database.saves == []
     assert len(rows) == 2
 
 
@@ -187,16 +212,14 @@ def test_execute_save_rejects_invalid_row_numbers(field, value):
         "GOOD", EstimateLineCategory.REGULAR, gross=10, poly=0, net=10, fine=9, wage=10
     )
     rows = [good, replace(good, code="BAD", **{field: value})]
-    presenter = _PresenterStub()
+    database = _Database()
     outcome, prep = EstimateEntryPersistenceService(
         EstimateEntrySnapshot.capture(rows, silver_rate=0.0)
-    ).execute_save(
-        voucher_no="1", date="2026-09-05", note="draft", save=presenter.save_estimate
-    )
+    ).execute_save(voucher_no="1", date="2026-09-05", note="draft", database=database)
     assert not outcome.success
     assert list(prep.row_errors) == [2]
     assert "Row 2" in outcome.error_detail
-    assert presenter.last_payload is None
+    assert database.saves == []
 
 
 def test_populated_row_without_code_cannot_be_silently_dropped():
@@ -213,16 +236,14 @@ def test_populated_row_without_code_cannot_be_silently_dropped():
         EstimateEntryRowState(gross=2),
         EstimateEntryRowState(),
     ]
-    presenter = _PresenterStub()
+    database = _Database()
     outcome, prep = EstimateEntryPersistenceService(
         EstimateEntrySnapshot.capture(rows, silver_rate=0.0)
-    ).execute_save(
-        voucher_no="1", date="2026-09-05", note="", save=presenter.save_estimate
-    )
+    ).execute_save(voucher_no="1", date="2026-09-05", note="", database=database)
     assert not outcome.success
     assert list(prep.row_errors) == [2]
     assert "code" in prep.row_errors[2].lower()
-    assert presenter.last_payload is None
+    assert database.saves == []
 
 
 def test_prepare_save_payload_raises_when_no_valid_rows():
@@ -250,7 +271,7 @@ def test_prepare_save_payload_raises_when_no_valid_rows():
         )
 
 
-def test_execute_save_invokes_presenter():
+def test_execute_save_saves_once():
     rows = [
         _row(
             "SAVE",
@@ -263,7 +284,7 @@ def test_execute_save_invokes_presenter():
         )
     ]
 
-    presenter = _PresenterStub()
+    database = _Database()
     service = EstimateEntryPersistenceService(
         EstimateEntrySnapshot.capture(rows, silver_rate=0.0)
     )
@@ -272,11 +293,11 @@ def test_execute_save_invokes_presenter():
         voucher_no="DOIT",
         date="2025-10-17",
         note="",
-        save=presenter.save_estimate,
+        database=database,
     )
 
     assert outcome.success is True
-    assert presenter.last_payload.voucher_no == "DOIT"
+    assert [save["voucher"] for save in database.saves] == ["DOIT"]
     assert list(prep.row_errors) == []
 
 
@@ -325,3 +346,191 @@ def test_build_row_states_from_items_roundtrip():
     assert rows[1].wage_type == "PC"
     assert rows[0].line_key == "line-r1"
     assert rows[1].line_key == "line-ret"
+
+
+# Saving ---------------------------------------------------------------------------
+
+
+def _payload(**changes) -> SavePayload:
+    ring = SaveItem(
+        code="REG",
+        row_number=1,
+        name="Ring",
+        gross=10.0,
+        poly=1.0,
+        net_wt=9.0,
+        purity=90.0,
+        wage_rate=50.0,
+        pieces=1,
+        wage=450.0,
+        fine=8.1,
+        is_return=False,
+        is_silver_bar=False,
+    )
+    bar = SaveItem(
+        code="BAR",
+        row_number=2,
+        name="Bar",
+        gross=2.0,
+        poly=0.0,
+        net_wt=2.0,
+        purity=99.0,
+        wage_rate=0.0,
+        pieces=1,
+        wage=0.0,
+        fine=1.98,
+        is_return=False,
+        is_silver_bar=True,
+        line_key="line-bar",
+    )
+    values = {
+        "voucher_no": "V100",
+        "date": "2025-01-01",
+        "silver_rate": 70000.0,
+        "note": "",
+        "last_balance_silver": 0.0,
+        "last_balance_amount": 0.0,
+        "items": (ring, bar),
+        "regular_items": (ring,),
+        "return_items": (bar,),
+        "totals": {"net_fine": 8.1, "net_wage": 450.0},
+    }
+    return SavePayload(**{**values, **changes})
+
+
+def test_saving_passes_bar_identity_in_the_single_atomic_save():
+    database = _Database()
+    database.save_result = EstimateSaveResult(bars_added=1)
+
+    outcome = store_estimate(database, _payload())
+
+    assert outcome.success
+    assert outcome.bars_added == 1
+    assert (
+        outcome.message == "Estimate 'V100' saved successfully. 1 silver bar created."
+    )
+    assert len(database.saves) == 1
+    (bar,) = database.saves[0]["returns"]
+    assert bar["is_silver_bar"] is True
+    assert (bar["net_wt"], bar["purity"], bar["line_key"]) == (2.0, 99.0, "line-bar")
+
+
+def test_a_renumbered_save_names_the_old_number_and_every_bar_change():
+    database = _Database()
+    database.save_result = EstimateSaveResult(bars_updated=2, bars_removed=1)
+
+    outcome = store_estimate(
+        database, _payload(original_voucher_no="V099", draft_token="draft")
+    )
+
+    assert database.saves[0]["original_voucher_no"] == "V099"
+    assert database.saves[0]["draft_token"] == "draft"
+    assert outcome.message == (
+        "Estimate 'V100' saved successfully. It was V099 before. "
+        "2 silver bars updated. 1 unused silver bar removed."
+    )
+
+
+@pytest.mark.parametrize(
+    "error,message",
+    [
+        (StorageError("database failure"), "Failed to save estimate 'V100'."),
+        (RuntimeError("database failure"), "Unexpected error saving estimate 'V100'."),
+    ],
+)
+def test_a_failed_save_says_why(error, message):
+    database = _Database()
+    database.save_error = error
+
+    outcome = store_estimate(database, _payload())
+
+    assert not outcome.success
+    assert (outcome.message, outcome.error_detail) == (message, "database failure")
+
+
+# Opening --------------------------------------------------------------------------
+
+
+def _saved(**line):
+    return {
+        "header": {
+            "voucher_no": "VX",
+            "date": "2025-02-02",
+            "silver_rate": 62000.0,
+            "note": "Sample",
+            "last_balance_silver": 2.5,
+            "last_balance_amount": 300.0,
+        },
+        "items": [
+            {
+                "item_code": "ITM",
+                "item_name": "Item",
+                "gross": 5.0,
+                "poly": 0.5,
+                "net_wt": 4.5,
+                "purity": 125.5,
+                "wage_rate": 20.0,
+                "pieces": 1,
+                "wage": 90.0,
+                "fine": 5.65,
+                "is_return": 1,
+                "is_silver_bar": 0,
+                "line_key": "loaded-line",
+                **line,
+            }
+        ],
+    }
+
+
+def test_opening_reads_the_header_and_lines_as_saved():
+    database = _Database()
+    database.estimate = _saved(wage_type="PC")
+
+    loaded = load_saved_estimate(database, "VX")
+
+    assert (loaded.voucher_no, loaded.date, loaded.note) == (
+        "VX",
+        "2025-02-02",
+        "Sample",
+    )
+    assert (loaded.last_balance_silver, loaded.last_balance_amount) == (2.5, 300.0)
+    (item,) = loaded.items
+    assert item.is_return is True
+    assert (item.wage_type, item.line_key) == ("PC", "loaded-line")
+    assert (item.purity, item.fine) == (125.5, 5.65)
+    assert database.item_lookups == []
+
+
+def test_opening_an_unknown_number_gives_nothing():
+    assert load_saved_estimate(_Database(), "VX") is None
+
+
+@pytest.mark.parametrize(
+    "catalog,expected",
+    [
+        ({"ITM": {"wage_type": "PC"}}, "PC"),
+        ({"ITM": {"wage_type": ""}}, "WT"),
+        ({}, "WT"),
+    ],
+)
+def test_an_old_line_without_a_wage_type_takes_it_from_the_catalog(catalog, expected):
+    database = _Database()
+    database.items = catalog
+    database.estimate = _saved()
+
+    loaded = load_saved_estimate(database, "VX")
+
+    assert loaded.items[0].wage_type == expected
+    assert database.item_lookups == [["ITM"]]
+
+
+@pytest.mark.parametrize("field", ["gross", "pieces", "id"])
+def test_an_estimate_with_an_unreadable_line_is_not_opened(field):
+    """Opening it without that line would delete the line at the next save."""
+    database = _Database()
+    database.estimate = _saved()
+    good = database.estimate["items"][0]
+    database.estimate["items"] = [good, {**good, "id": 2, field: "damaged"}]
+
+    with pytest.raises(ValueError, match="Line 2 could not be read"):
+        load_saved_estimate(database, "VX")

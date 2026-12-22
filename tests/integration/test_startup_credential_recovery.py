@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from PySide6.QtWidgets import QDialog, QMessageBox
 
+from silverestimate.controllers import authentication
 from silverestimate.controllers import startup_controller as startup_module
 from silverestimate.controllers.startup_controller import (
     StartupController,
@@ -28,11 +29,6 @@ def shop(tmp_path, monkeypatch, settings_stub, qt_app):
     vault = TwinVault()
     monkeypatch.setattr(credential_store, "vault", vault)
     monkeypatch.setattr(startup_module, "DB_PATH", str(path))
-    monkeypatch.setattr(
-        startup_module,
-        "run_authentication",
-        lambda *a, **k: auth_service.run_authentication(*a, **k),
-    )
     monkeypatch.setattr(
         startup_module,
         "perform_data_wipe",
@@ -79,7 +75,7 @@ def _sign_in(monkeypatch, word):
         def get_password(self):
             return word
 
-    monkeypatch.setattr(auth_service, "LoginDialog", Login)
+    monkeypatch.setattr(authentication, "LoginDialog", Login)
     return StartupController().authenticate_and_prepare()
 
 

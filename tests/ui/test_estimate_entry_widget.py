@@ -11,11 +11,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from silverestimate.domain.estimate_entry import LoadedEstimate, SaveItem
 from silverestimate.domain.estimate_models import EstimateLineCategory
 from silverestimate.infrastructure.settings import SettingsKey, get_app_settings
 from silverestimate.persistence.database_manager import DatabaseManager
 from silverestimate.persistence.errors import StorageError
-from silverestimate.presenter.estimate_entry_presenter import LoadedEstimate, SaveItem
 from silverestimate.ui.application_theme import apply_light_application_theme
 from silverestimate.ui.estimate_entry_components.totals_panel import TotalsPanel
 from silverestimate.ui.estimate_entry_logic import (
@@ -102,11 +102,14 @@ def test_widget_initializes_voucher_and_empty_regular_row(
 
 
 def test_load_estimate_signal_connection_is_idempotent(
-    make_estimate_widget, qt_app, fake_db
+    make_estimate_widget, qt_app, fake_db, monkeypatch
 ):
     widget = make_estimate_widget(fake_db)
     load_calls = []
-    widget.presenter.load_estimate = lambda voucher_no: load_calls.append(voucher_no)
+    monkeypatch.setattr(
+        "silverestimate.ui.estimate_entry_workflow_controller.load_saved_estimate",
+        lambda _db, voucher_no: load_calls.append(voucher_no),
+    )
 
     widget.reconnect_load_estimate()
     widget.reconnect_load_estimate()
@@ -118,7 +121,7 @@ def test_load_estimate_signal_connection_is_idempotent(
 def test_ctrl_h_opens_estimate_history_once(make_estimate_widget, qt_app, fake_db):
     widget = make_estimate_widget(fake_db)
     history_calls = []
-    widget.presenter.open_history = lambda: history_calls.append(True)
+    widget.workflow_controller.open_history_dialog = lambda: history_calls.append(True)
     widget.show()
     widget.voucher_edit.setFocus()
     qt_app.processEvents()
@@ -274,7 +277,7 @@ def test_totals_after_apply_loaded_estimate(make_estimate_widget, qt_app, fake_d
         ),
     )
 
-    assert widget.apply_loaded_estimate(loaded)
+    assert widget.workflow_controller.apply_loaded_estimate(loaded)
     assert float(widget.total_gross_label.text()) == pytest.approx(10.0)
     assert float(widget.return_gross_label.text()) == pytest.approx(2.0)
     assert float(widget.net_fine_label.text()) == pytest.approx(6.9, abs=0.01)
@@ -584,7 +587,7 @@ def test_populate_row_updates_code_cell(make_estimate_widget, qt_app, fake_db):
         widget.table_controller.add_empty_row()
 
     table.set_cell_text(0, COL_CODE, "old-code")
-    widget.populate_row(
+    widget.table_controller._get_table_adapter().populate_row(
         0,
         {"code": "new123", "name": "New Item", "purity": 91.6, "wage_rate": 10.0},
     )
@@ -596,7 +599,7 @@ def test_populate_row_updates_code_cell(make_estimate_widget, qt_app, fake_db):
     assert table.get_row_state(0).code == "NEW123"
 
 
-def test_prompt_item_selection_uses_widget_parent(
+def test_an_unknown_code_is_replaced_by_the_item_chosen_for_it(
     make_estimate_widget, qt_app, fake_db, monkeypatch
 ):
     widget = make_estimate_widget(fake_db)
@@ -609,7 +612,7 @@ def test_prompt_item_selection_uses_widget_parent(
             captured["parent"] = parent
 
         def exec(self):
-            return QDialog.DialogCode.Accepted
+            return answer
 
         def get_selected_item(self):
             return {
@@ -621,18 +624,41 @@ def test_prompt_item_selection_uses_widget_parent(
             }
 
     monkeypatch.setattr(
-        "silverestimate.ui.estimate_entry_workflow_controller.ItemSelectionDialog",
+        "silverestimate.ui.estimate_entry_table_controller.ItemSelectionDialog",
         _DialogStub,
-        raising=False,
     )
 
-    picked = widget.prompt_item_selection("bad")
+    fake_db.get_item_by_code = lambda code: None
+    del widget.table_controller.fill_from_code
 
-    assert captured["db_manager"] is fake_db
-    assert captured["search_term"] == "bad"
+    answer = QDialog.DialogCode.Rejected
+    assert widget.table_controller.fill_from_code(0, "BAD") is False
+    assert widget.item_table.get_cell_text(0, COL_CODE) == ""
+
+    answer = QDialog.DialogCode.Accepted
+    assert widget.table_controller.fill_from_code(0, "BAD") is True
+    assert captured["db_manager"] is widget.db_manager
+    assert captured["search_term"] == "BAD"
     assert captured["parent"] is widget
-    assert picked is not None
-    assert picked["code"] == "ALT001"
+    assert widget.item_table.get_cell_text(0, COL_CODE) == "ALT001"
+
+
+def test_a_failed_item_lookup_is_not_an_unknown_code(make_estimate_widget, fake_db):
+    widget = make_estimate_widget(fake_db)
+    del widget.table_controller.fill_from_code
+    asked = []
+    widget.table_controller._choose_item = lambda code: asked.append(code)
+
+    def fail(_code):
+        raise StorageError("database failure")
+
+    fake_db.get_item_by_code = fail
+
+    with pytest.raises(StorageError, match="database failure"):
+        widget.table_controller.fill_from_code(0, "REG")
+
+    # Choosing another item would answer a question nobody asked.
+    assert asked == []
 
 
 @pytest.mark.parametrize(
@@ -669,7 +695,7 @@ def test_apply_loaded_estimate_preserves_pieces(
         ),
     )
 
-    assert widget.apply_loaded_estimate(loaded)
+    assert widget.workflow_controller.apply_loaded_estimate(loaded)
     table = widget.item_table
     assert table.get_cell_text(0, COL_PIECES) == str(expected_pieces)
     pieces_index = table.get_model().index(0, COL_PIECES)

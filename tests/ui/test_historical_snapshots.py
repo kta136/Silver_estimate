@@ -1,5 +1,6 @@
 """Real entry, preview and resave preserve detached historical lines."""
 
+from silverestimate.services.estimate_entry_persistence import load_saved_estimate
 from silverestimate.ui.estimate_entry_totals_controller import (
     EstimateEntryTotalsController,
 )
@@ -28,7 +29,7 @@ def test_open_preview_and_note_save_preserve_historical_lines(
     before = db.get_estimate_by_voucher("1")
     widget = make_estimate_widget(db)
     assert widget.workflow_controller.apply_loaded_estimate(
-        widget.presenter.load_estimate("1")
+        load_saved_estimate(db, "1")
     )
     active = [row for row in widget.item_table.get_all_rows() if not row.is_empty()]
     assert len(active) == 1

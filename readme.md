@@ -50,9 +50,8 @@ The app helps silver shops to:
 
 - **UI layer**: PySide6 widgets in `silverestimate/ui/` handle estimate entry, item master, silver bar management, history, and supporting dialogs.
 - **Theme layer**: `silverestimate/ui/application_theme.py`, `theme_tokens.py`, `shared_screen_theme.py`, and `themed_controls.py` keep the app on a strict light theme and preserve visible combo/spinbox arrows under Qt stylesheets.
-- **Presenter**: `silverestimate/presenter/estimate_entry_presenter.py` coordinates estimate workflows, keeping UI widgets thin and testable.
-- **Controllers**: Startup, navigation, and live-rate controllers bootstrap the app, wire menus/toolbars, and manage background refresh cadence.
-- **Services**: `MainCommands`, `SettingsService`, and `AuthService` encapsulate reusable logic; authentication relies on the secure credential store.
+- **Controllers**: Sign-in, startup, navigation, live-rate and `MainCommands` controllers bootstrap the app, wire menus, and run the commands that ask or tell the user something.
+- **Services**: Loading and saving estimates, settings, passwords, live rates and catalog transfer. Services never open a window; password checks rely on the secure credential store.
 - **Persistence**: `DatabaseManager`, `SqlCipherConnectionBroker`, and role-specific repositories manage direct encrypted connections, schema-v10 creation and validation, encrypted WAL/journals, maintenance draining, and staged recovery.
 - **Security & infrastructure**: Windows Credential Manager credential storage (`silverestimate/security/credential_store.py`), Qt6 startup bootstrap (`silverestimate/infrastructure/qt_bootstrap.py`), structured logging with daily rotation and optional cleanup, and QSettings helpers maintain app state safely.
 
@@ -65,7 +64,7 @@ The app helps silver shops to:
 - No API key or authorization header is required while the endpoint remains public. A verified snapshot is retained for offline/stale display.
 
 ### Key Design Principles
-- Separation of concerns: UI, presenter, services, and persistence remain loosely coupled.
+- Separation of concerns: services and persistence never depend on the screens; a test enforces it.
 - Security-first: Encrypted database, credentials in Windows Credential Manager, safe defaults for settings.
 - Modular: Focused modules for UI, calculations, repositories, and infrastructure.
 - Responsive: Signal/slot updates, debounced tasks, async flush handling.
@@ -178,16 +177,16 @@ Key areas of the codebase:
 - `main.py` – thin application entry point.
 - `silverestimate/infrastructure/application.py` – `ApplicationBuilder` and QApplication lifecycle.
 - `silverestimate/infrastructure/qt_bootstrap.py` – Qt6 startup options for Windows dark-mode suppression and high-DPI rounding.
-- `silverestimate/controllers/` – startup, navigation, and live-rate controllers.
-- `silverestimate/presenter/estimate_entry_presenter.py` – presenter coordinating save/load logic and calculations.
-- `silverestimate/ui/estimate_entry.py` – main estimate widget combining UI helpers and presenter.
+- `silverestimate/controllers/` – sign-in, startup, navigation, live-rate and voucher-deletion controllers, and the main commands.
+- `silverestimate/services/estimate_entry_persistence.py` – checks, saves and loads the estimate on the entry screen.
+- `silverestimate/ui/estimate_entry.py` – main estimate widget, with its layout, table, totals and workflow controllers.
 - `silverestimate/ui/estimate_entry_logic/column_specs.py` – shared estimate-table column registry for headers, editability, precision, widths, and navigation order.
 - `silverestimate/ui/application_theme.py`, `theme_tokens.py`, `shared_screen_theme.py`, and `themed_controls.py` – strict light theme and reusable desktop controls.
 - `silverestimate/ui/print_report.py` – what estimate slips and silver-bar lists say: sections, columns, subtotals and final figures.
 - `silverestimate/ui/print_painter.py` – splits a report into pages and draws it, the same way for preview, PDF and paper.
 - `silverestimate/ui/print_manager.py` and `print_preview.py` – printing, PDF export and the preview window.
 - `silverestimate/ui/print_page_settings.py` – the saved printer, paper, margins and preview zoom.
-- `silverestimate/services/` – auth, settings, the DDA live-rate transport, main commands, and catalog transfer.
+- `silverestimate/services/` – passwords, settings, estimate saving and loading, the DDA live-rate transport, and catalog transfer.
 - `silverestimate/persistence/` – `DatabaseManager`, current schema definition, SQLCipher broker, and repositories.
 - `silverestimate/security/` – Argon2id password policy and Windows Credential Manager credential storage.
 - `silverestimate/infrastructure/` – logging, settings helpers, and app constants.

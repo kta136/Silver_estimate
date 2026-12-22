@@ -28,7 +28,6 @@ from .settings_appearance_page import (
     SettingsAppearanceController,
 )
 from .settings_data_page import (
-    DataManagementActions,
     DataManagementPage,
     SettingsDataController,
 )
@@ -229,17 +228,6 @@ class SettingsDialog(QDialog):
             self._appearance_settings_actions(),
         )
         self._logging_settings_controller = SettingsLoggingController(self.settings)
-        self._data_settings_controller = SettingsDataController(
-            database_provider=lambda: self.main_window.db,
-            actions=DataManagementActions(
-                delete_all_estimates=self.main_window.delete_all_estimates,
-                delete_vouchers_by_range=self.main_window.delete_vouchers_by_range,
-                delete_all_data=self.main_window.delete_all_data,
-                restore_item_catalog=self.main_window.show_catalog_restore_dialog,
-                create_item_catalog_backup=self.main_window.show_catalog_backup_dialog,
-                close_after_restore=self.main_window.close_after_restore,
-            ),
-        )
         self._security_settings_controller = SettingsSecurityController(
             lambda: self.main_window.db
         )
@@ -529,7 +517,9 @@ class SettingsDialog(QDialog):
     def _create_data_tab(self):
         """Create the independently owned data-management page."""
         self.data_page = DataManagementPage(
-            self._data_settings_controller,
+            SettingsDataController(lambda: self.main_window.db),
+            self.main_window.commands,
+            self.main_window.close_after_restore,
             self,
         )
         return self.data_page

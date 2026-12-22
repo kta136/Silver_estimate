@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QPushButton
 
 from silverestimate.infrastructure.settings import SettingsKey, get_app_settings
 from silverestimate.persistence.database_manager import (
@@ -13,7 +14,6 @@ from silverestimate.persistence.database_manager import (
 )
 from silverestimate.ui.maintenance_progress import MaintenanceProgressDialog
 from silverestimate.ui.settings_data_page import (
-    DataManagementActions,
     DataManagementPage,
     SettingsDataController,
     format_backup_time,
@@ -69,17 +69,48 @@ def test_worker_error_returns_only_after_thread_stops(qtbot):
     assert not dialog._worker.isRunning()
 
 
-def make_page(qtbot, database, close_after_restore=lambda: None):
-    actions = DataManagementActions(
-        *(lambda: None for _ in range(5)), close_after_restore=close_after_restore
+class _Commands:
+    """Records which of the main window's commands a button asked for."""
+
+    def __init__(self):
+        self.asked = []
+
+    def __getattr__(self, name):
+        return lambda *_args: self.asked.append(name)
+
+
+@pytest.mark.parametrize(
+    "button,command",
+    [
+        ("Back Up Item Catalog...", "create_item_catalog_backup"),
+        ("Restore Item Catalog...", "restore_item_catalog"),
+        ("Delete Vouchers by Range...", "delete_vouchers_by_range"),
+        ("Delete All Estimates...", "delete_all_estimates"),
+        ("Delete All Data...", "delete_all_data"),
+    ],
+)
+def test_each_button_runs_its_own_command(qtbot, settings_stub, button, command):
+    del settings_stub
+    commands = _Commands()
+    page = DataManagementPage(
+        SettingsDataController(lambda: None), commands, lambda: None
     )
+    qtbot.addWidget(page)
+    (found,) = [b for b in page.findChildren(QPushButton) if b.text() == button]
+    found.click()
+    assert commands.asked == [command]
+
+
+def make_page(qtbot, database, close_after_restore=lambda: None):
     owner = threading.get_ident()
 
     def provider():
         assert threading.get_ident() == owner
         return database
 
-    page = DataManagementPage(SettingsDataController(provider, actions))
+    page = DataManagementPage(
+        SettingsDataController(provider), _Commands(), close_after_restore
+    )
     qtbot.addWidget(page)
     return page
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime
-from typing import TYPE_CHECKING, Dict, Optional, cast
+from typing import TYPE_CHECKING, Dict, Optional
 
 from PySide6.QtCore import (
     QDate,
@@ -30,12 +30,12 @@ from silverestimate.persistence.errors import StorageError
 from silverestimate.services.estimate_entry_persistence import (
     EstimateEntryPersistenceService,
     SaveValidationError,
+    load_saved_estimate,
 )
 from silverestimate.ui.estimate_deletion_dialog import confirm_estimate_deletion
 
 from .estimate_entry_logic.constants import COL_CODE, COL_GROSS
 from .estimate_entry_theme import refresh_widget_style
-from .item_selection_dialog import ItemSelectionDialog
 from .message_dialogs import ask, ask_save_discard, with_details
 from .themed_controls import ThemedDoubleSpinBox
 
@@ -100,7 +100,7 @@ class EstimateEntryWorkflowController:
         return self.host
 
     def load_estimate(self):
-        if self.host.initializing or not self.host.presenter:
+        if self.host.initializing:
             return
 
         voucher_no = self.host.voucher_edit.text().strip()
@@ -108,40 +108,28 @@ class EstimateEntryWorkflowController:
             return
 
         self.host._status(f"Loading estimate {voucher_no}...", 2000)
+        if not self._open_estimate(voucher_no):
+            self.host.set_voucher_number(self.host._active_voucher_no)
+
+    def _open_estimate(self, voucher_no: str) -> bool:
+        """Show a saved estimate here, or say why the current entry was kept."""
         try:
-            loaded = self.host.presenter.load_estimate(voucher_no)
-            if loaded:
-                if self.apply_loaded_estimate(loaded):
-                    self.host._status(
-                        f"Estimate {voucher_no} loaded successfully.", 3000
-                    )
-                else:
-                    self.host.set_voucher_number(
-                        getattr(self.host, "_active_voucher_no", voucher_no)
-                    )
-                    self.host._notify(
-                        f"Estimate {voucher_no} could not be opened.",
-                        5000,
-                        level="error",
-                    )
-            else:
+            loaded = load_saved_estimate(self.host.db_manager, voucher_no)
+            if loaded is None:
                 self.host._notify(
                     f"No estimate {voucher_no}. Your current entry was kept.",
                     5000,
                     level="warning",
                 )
-                active_voucher = getattr(self.host, "_active_voucher_no", voucher_no)
-                self.host.set_voucher_number(active_voucher)
+                return False
+            if self.apply_loaded_estimate(loaded):
+                return True
+            problem = f"Estimate {voucher_no} could not be opened."
         except Exception as exc:
             self.host.logger.warning("Failed to load estimate %s: %s", voucher_no, exc)
-            self.host.set_voucher_number(
-                getattr(self.host, "_active_voucher_no", voucher_no)
-            )
-            self.host._notify(
-                f"Estimate {voucher_no} could not be opened: {exc}",
-                6000,
-                level="error",
-            )
+            problem = f"Estimate {voucher_no} could not be opened: {exc}"
+        self.host._notify(problem, 6000, level="error")
+        return False
 
     def safe_load_estimate(self):
         if self.host._loading_estimate or self.host.initializing:
@@ -185,9 +173,6 @@ class EstimateEntryWorkflowController:
             self.host.voucher_edit.setFocus()
             return False
 
-        if not self.host.presenter:
-            return False
-
         snapshot = self._capture_snapshot()
         if not self._confirm_rows_without_weight(snapshot.rows):
             return False
@@ -204,7 +189,7 @@ class EstimateEntryWorkflowController:
                 voucher_no=voucher_no,
                 date=self.host.date_edit.date().toString("yyyy-MM-dd"),
                 note=self.host.note_edit.text().strip(),
-                save=self.host.presenter.save_estimate,
+                database=self.host.db_manager,
                 original_voucher_no=original,
                 draft_token=recovery.token if recovery is not None else None,
             )
@@ -260,11 +245,10 @@ class EstimateEntryWorkflowController:
         with, which is None for a new estimate. A saved estimate is only ever
         changed by the entry that opened it.
         """
-        presenter = self.host.presenter
-        assert presenter is not None
+        database = self.host.db_manager
         original = self.host.open_voucher_no
-        taken = presenter.estimate_exists(typed)
-        if original is not None and not presenter.estimate_exists(original):
+        taken = database.estimate_exists(typed)
+        if original is not None and not database.estimate_exists(original):
             if not ask(
                 self._parent_widget(),
                 title="Estimate Was Deleted",
@@ -279,7 +263,7 @@ class EstimateEntryWorkflowController:
         if original is None:
             if not taken:
                 return typed, None
-            free = presenter.next_voucher_no()
+            free = str(database.generate_voucher_no())
             if not ask(
                 self._parent_widget(),
                 title="Number Already Used",
@@ -390,11 +374,8 @@ class EstimateEntryWorkflowController:
         self, voucher_no: str, saved_rows: tuple[EstimateEntryRowState, ...]
     ) -> None:
         """Keep a continuing draft's snapshots aligned with the committed save."""
-        presenter = self.host.presenter
-        if presenter is None:
-            return
         try:
-            loaded = presenter.load_estimate(voucher_no)
+            loaded = load_saved_estimate(self.host.db_manager, voucher_no)
             if loaded is None:
                 return
             saved = {item.line_key: item for item in loaded.items if item.line_key}
@@ -433,12 +414,12 @@ class EstimateEntryWorkflowController:
         if not voucher_no:
             return
 
-        if not self.host.presenter or not confirm_estimate_deletion(
+        if not confirm_estimate_deletion(
             self._parent_widget(), voucher_no, self._estimate_summary()
         ):
             return
         try:
-            self.host.presenter.delete_estimate(voucher_no)
+            self.host.db_manager.delete_single_estimate(voucher_no)
         except StorageError as exc:
             QMessageBox.warning(
                 self._parent_widget(),
@@ -513,8 +494,7 @@ class EstimateEntryWorkflowController:
         self.host.processing_cell = True
         try:
             self.host.voucher_edit.clear()
-            if self.host.presenter:
-                self.host.presenter.generate_voucher()
+            self.show_next_voucher_number()
             self.host.date_edit.setDate(QDate.currentDate())
             self.host.silver_rate_spin.setValue(0)
             self.host.note_edit.clear()
@@ -541,9 +521,28 @@ class EstimateEntryWorkflowController:
     def confirm_exit(self) -> bool:
         return self._confirm_unsaved("exiting")
 
-    def show_history(self):
-        if self.host.presenter:
-            self.host.presenter.open_history()
+    def show_history(self) -> None:
+        """Let the user pick a saved estimate, and open it here."""
+        try:
+            voucher_no = self.open_history_dialog()
+        except Exception as exc:
+            self.host.logger.error("Estimate History failed: %s", exc, exc_info=True)
+            self.host._notify(
+                f"Estimate History could not be opened: {exc}", 5000, level="error"
+            )
+            return
+        if voucher_no:
+            self._open_estimate(voucher_no)
+
+    def show_next_voucher_number(self) -> None:
+        """Put the next number in the box, or none when it cannot be read."""
+        try:
+            voucher_no = str(self.host.db_manager.generate_voucher_no())
+        except StorageError as exc:
+            self.host.set_voucher_number("")
+            self.host._notify(str(exc), 6000, level="error")
+            return
+        self.host.set_voucher_number(voucher_no)
 
     def toggle_return_mode(self, *_args):
         self._change_mode(returns=not self.host.return_mode, silver_bars=False)
@@ -619,14 +618,6 @@ class EstimateEntryWorkflowController:
             min(row, self.host.item_table.rowCount() - 1), COL_CODE
         )
 
-    def prompt_item_selection(self, code: str) -> Optional[Dict]:
-        dialog = ItemSelectionDialog(
-            self.host.db_manager, code, parent=self._parent_widget()
-        )
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            return cast(Optional[Dict], dialog.get_selected_item())
-        return None
-
     def open_history_dialog(self) -> Optional[str]:
         from silverestimate.ui.estimate_history import EstimateHistoryDialog
 
@@ -668,38 +659,10 @@ class EstimateEntryWorkflowController:
 
     def open_saved_estimate(self, voucher_no: str) -> bool:
         """Open a report voucher without overwriting an unconfirmed entry draft."""
-        presenter = self.host.presenter
-        if presenter is None:
-            return False
-        if not self._confirm_history_replacement():
-            return False
-        try:
-            loaded = presenter.load_estimate(voucher_no)
-            if loaded is None:
-                self.host._notify(
-                    f"No estimate {voucher_no}. Your current entry was kept.",
-                    5000,
-                    level="warning",
-                )
-                return False
-            return self.apply_loaded_estimate(loaded)
-        except Exception as exc:
-            self.host.logger.warning(
-                "Could not open report voucher %s: %s", voucher_no, exc
-            )
-            self.host._notify(
-                f"Estimate {voucher_no} could not be opened: {exc}",
-                6000,
-                level="error",
-            )
-            return False
+        return self._confirm_history_replacement() and self._open_estimate(voucher_no)
 
-    def show_silver_bar_management(self) -> None:
-        if hasattr(self.host.main_window, "show_silver_bars"):
-            self.host.main_window.show_silver_bars()
-
-    def show_silver_bars(self):
-        self.show_silver_bar_management()
+    def show_silver_bars(self) -> None:
+        self.host.main_window.show_silver_bars()
 
     def _restore_entry_after_failed_load(self, previous_rows, previous_header) -> None:
         voucher, date, rate, note, silver, amount, was_loaded = previous_header

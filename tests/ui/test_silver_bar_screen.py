@@ -191,7 +191,7 @@ def test_a_list_chosen_in_silver_bar_history_opens_in_the_screen(
 
     monkeypatch.setattr(SilverBarHistoryDialog, "exec", choose)
 
-    window.show_silver_bar_history()
+    window.navigation_controller.show_silver_bar_history()
 
     screen = window.silver_bar_widget
     assert window.stack.currentWidget() is screen

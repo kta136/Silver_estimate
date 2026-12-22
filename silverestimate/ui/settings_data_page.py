@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from PySide6.QtWidgets import (
     QFileDialog,
@@ -25,11 +25,13 @@ from silverestimate.persistence.database_manager import (
     MaintenanceOutcome,
     MaintenanceStatus,
 )
-from silverestimate.services.main_commands import MainCommandOutcome
 from silverestimate.ui.database_maintenance import run_database_maintenance
 from silverestimate.ui.display_formatting import format_local_timestamp
 from silverestimate.ui.maintenance_progress import MaintenanceProgressDialog
 from silverestimate.ui.message_dialogs import ask_text, with_details
+
+if TYPE_CHECKING:
+    from silverestimate.controllers.main_commands import MainCommands
 
 LOGGER = logging.getLogger(__name__)
 DATABASE_BACKUP_FILTER = "Silver Estimate Encrypted Backup (*.sedbbackup)"
@@ -42,72 +44,24 @@ def format_backup_time(stamp: str | None) -> str:
 
 
 @dataclass(frozen=True)
-class DataManagementActions:
-    """High-level application commands surfaced by the data page."""
-
-    delete_all_estimates: Callable[[], MainCommandOutcome]
-    delete_all_data: Callable[[], MainCommandOutcome]
-    restore_item_catalog: Callable[[], MainCommandOutcome]
-    create_item_catalog_backup: Callable[[], MainCommandOutcome]
-    delete_vouchers_by_range: Callable[[], MainCommandOutcome]
-    close_after_restore: Callable[[], None]
-
-
-@dataclass(frozen=True)
 class DataActionResult:
-    """Explicit result for a data-management action."""
+    """How a backup or restore of the database ended."""
 
     succeeded: bool
     message: str = ""
     path: str | None = None
-    cancelled: bool = False
 
 
 class SettingsDataController:
-    """Invoke data commands through narrow, testable dependencies."""
+    """Back up the database and put a backup in its place."""
 
-    def __init__(
-        self,
-        database_provider: Callable[[], DatabaseManager | None],
-        actions: DataManagementActions,
-    ) -> None:
+    def __init__(self, database_provider: Callable[[], DatabaseManager | None]) -> None:
         self._database_provider = database_provider
-        self._actions = actions
 
     def for_worker(self) -> SettingsDataController:
         """Resolve the UI-owned database provider before dispatching work."""
         database = self._database_provider()
-        return SettingsDataController(lambda: database, self._actions)
-
-    def delete_all_estimates(self) -> DataActionResult:
-        return self._run_command(
-            self._actions.delete_all_estimates,
-            "Delete-all-estimates command",
-        )
-
-    def delete_vouchers_by_range(self) -> DataActionResult:
-        return self._run_command(
-            self._actions.delete_vouchers_by_range,
-            "Delete-vouchers-by-range command",
-        )
-
-    def delete_all_data(self) -> DataActionResult:
-        return self._run_command(
-            self._actions.delete_all_data,
-            "Delete-all-data command",
-        )
-
-    def restore_item_catalog(self) -> DataActionResult:
-        return self._run_command(
-            self._actions.restore_item_catalog,
-            "Item-catalog restore command",
-        )
-
-    def create_item_catalog_backup(self) -> DataActionResult:
-        return self._run_command(
-            self._actions.create_item_catalog_backup,
-            "Item-catalog backup command",
-        )
+        return SettingsDataController(lambda: database)
 
     def create_database_backup(self, destination: str) -> DataActionResult:
         database = self._database_provider()
@@ -147,9 +101,6 @@ class SettingsDataController:
                 return DataActionResult(False, str(exc))
         return restored[0]
 
-    def close_after_restore(self) -> None:
-        self._actions.close_after_restore()
-
     @staticmethod
     def ensure_backup_suffix(path: str) -> str:
         return path if path.lower().endswith(".sedbbackup") else f"{path}.sedbbackup"
@@ -164,24 +115,6 @@ class SettingsDataController:
             path=outcome.path or fallback_path,
         )
 
-    @staticmethod
-    def _run_command(
-        command: Callable[[], MainCommandOutcome],
-        label: str,
-    ) -> DataActionResult:
-        try:
-            outcome = command()
-        except Exception as exc:
-            LOGGER.error("%s failed: %s", label, exc, exc_info=True)
-            return DataActionResult(False, str(exc))
-        if outcome.succeeded or outcome.cancelled:
-            return DataActionResult(
-                succeeded=outcome.succeeded,
-                message=outcome.message,
-                cancelled=outcome.cancelled,
-            )
-        return DataActionResult(False, outcome.message or f"{label} failed.")
-
 
 class DataManagementPage(QWidget):
     """Own data-management controls and their user feedback."""
@@ -189,10 +122,14 @@ class DataManagementPage(QWidget):
     def __init__(
         self,
         controller: SettingsDataController,
+        commands: MainCommands,
+        close_after_restore: Callable[[], None],
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._controller = controller
+        self._commands = commands
+        self._close_after_restore = close_after_restore
         self._maintenance_active = False
         self._build_ui()
 
@@ -252,10 +189,7 @@ class DataManagementPage(QWidget):
             "Vouchers with protected silver bars are skipped."
         )
         self.delete_range_button.clicked.connect(
-            lambda: self._run_command(
-                self._controller.delete_vouchers_by_range,
-                "Delete Vouchers by Range",
-            )
+            self._commands.delete_vouchers_by_range
         )
         layout.addLayout(
             self._action_row(
@@ -271,10 +205,7 @@ class DataManagementPage(QWidget):
             "Requires typing DELETE to confirm"
         )
         self.delete_estimates_button.clicked.connect(
-            lambda: self._run_command(
-                self._controller.delete_all_estimates,
-                "Delete All Estimates",
-            )
+            self._commands.delete_all_estimates
         )
         layout.addLayout(
             self._action_row(
@@ -290,12 +221,7 @@ class DataManagementPage(QWidget):
             "Includes: estimates, items, silver bars, lists\n"
             "Requires typing DELETE to confirm"
         )
-        self.delete_all_data_button.clicked.connect(
-            lambda: self._run_command(
-                self._controller.delete_all_data,
-                "Delete All Data",
-            )
-        )
+        self.delete_all_data_button.clicked.connect(self._commands.delete_all_data)
         layout.addLayout(
             self._action_row(
                 self.delete_all_data_button,
@@ -317,10 +243,7 @@ class DataManagementPage(QWidget):
             "Round-trip safe for future imports"
         )
         self.create_item_backup_button.clicked.connect(
-            lambda: self._run_command(
-                self._controller.create_item_catalog_backup,
-                "Create Item Backup",
-            )
+            self._commands.create_item_catalog_backup
         )
         layout.addLayout(
             self._action_row(
@@ -337,10 +260,7 @@ class DataManagementPage(QWidget):
             "Does not remove items that are not in the file"
         )
         self.restore_item_backup_button.clicked.connect(
-            lambda: self._run_command(
-                self._controller.restore_item_catalog,
-                "Restore Item Backup",
-            )
+            self._commands.restore_item_catalog
         )
         layout.addLayout(
             self._action_row(
@@ -502,7 +422,7 @@ class DataManagementPage(QWidget):
         finally:
             self._maintenance_active = False
         if result.succeeded:
-            self._controller.close_after_restore()
+            self._close_after_restore()
         else:
             QMessageBox.critical(
                 self,
@@ -510,19 +430,9 @@ class DataManagementPage(QWidget):
                 with_details("The current data was not changed.", result.message),
             )
 
-    def _run_command(
-        self,
-        command: Callable[[], DataActionResult],
-        title: str,
-    ) -> None:
-        result = command()
-        if not result.succeeded and not result.cancelled:
-            QMessageBox.critical(self, title, result.message)
-
 
 __all__ = [
     "DataActionResult",
-    "DataManagementActions",
     "DataManagementPage",
     "SettingsDataController",
 ]

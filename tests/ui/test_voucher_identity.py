@@ -343,7 +343,7 @@ def test_an_old_recovery_copy_only_updates_the_estimate_it_was_made_from(
         assert _save(widget)
         assert _note(history_db, "5") == "Unfinished"
         return
-    free = widget.presenter.next_voucher_no()
+    free = history_db.generate_voucher_no()
     confirmations.always(f"Save as {free}")
     assert _save(widget)
     assert history_db.get_estimate_by_voucher("5") == before

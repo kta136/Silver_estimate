@@ -99,7 +99,7 @@ def capture_approved_gallery(
         assert label.mapTo(entry, label.rect().topRight()).x() < entry.width()
         assert label.fontMetrics().horizontalAdvance(label.text()) <= label.width()
 
-    window.show_item_master()
+    window.navigation_controller.show_item_master()
     catalog = window.item_master_widget
     catalog.items_table.selectRow(0)
     save(catalog, "item-master")

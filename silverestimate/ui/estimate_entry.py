@@ -4,15 +4,13 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Mapping, Optional
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QWidget
 
-from silverestimate.domain.estimate_entry import LoadedEstimate
 from silverestimate.domain.estimate_models import TotalsResult
 from silverestimate.persistence.draft_repository import DraftRepository
-from silverestimate.presenter import EstimateEntryPresenter
 
 from .estimate_draft_recovery import EstimateDraftRecovery
 from .estimate_entry_layout_controller import EstimateEntryLayoutController
@@ -137,28 +135,12 @@ class EstimateEntryWidget(QWidget):
     def confirm_exit(self) -> bool:
         return self.workflow_controller.confirm_exit()
 
-    def show_silver_bars(self) -> None:
-        self.workflow_controller.show_silver_bars()
-
-    def refresh_silver_rate(self) -> None:
-        self.workflow_controller.refresh_silver_rate()
-
-    # EstimateEntryView boundary used by the presenter.
-    def prompt_item_selection(self, code: str) -> Optional[Mapping[str, object]]:
-        return self.workflow_controller.prompt_item_selection(code)
-
-    def open_history_dialog(self) -> Optional[str]:
-        return self.workflow_controller.open_history_dialog()
-
-    def apply_loaded_estimate(self, loaded: LoadedEstimate) -> bool:
-        return self.workflow_controller.apply_loaded_estimate(loaded)
-
     sidebar_actions: QWidget
     status_line_label: QLabel
     command_strip: QWidget
     estimate_more_button: QToolButton
 
-    def __init__(self, db_manager, main_window, estimate_source=None):
+    def __init__(self, db_manager, main_window):
         super().__init__()
 
         self.logger = logging.getLogger(__name__)
@@ -169,10 +151,6 @@ class EstimateEntryWidget(QWidget):
 
         self.db_manager = db_manager
         self.main_window = main_window
-        # Tests pass a stand-in for the estimate calls; the app uses the database.
-        self.presenter: EstimateEntryPresenter | None = EstimateEntryPresenter(
-            self, db_manager if estimate_source is None else estimate_source
-        )
 
         draft_repository = getattr(db_manager, "draft_repository", None)
         self.draft_recovery = (
@@ -219,16 +197,13 @@ class EstimateEntryWidget(QWidget):
         self.table_controller.clear_all_rows()
         self.table_controller.add_empty_row()
 
-        if self.presenter:
-            try:
-                self.presenter.generate_voucher(silent=True)
-                self.logger.info("Generated new voucher silently.")
-                self.secondary_actions.enable_delete_estimate(False)
-                self._estimate_loaded = False
-            except Exception as exc:
-                self.logger.error(
-                    "Error generating voucher number silently: %s", exc, exc_info=True
-                )
+        self.secondary_actions.enable_delete_estimate(False)
+        try:
+            self.workflow_controller.show_next_voucher_number()
+        except Exception as exc:
+            self.logger.error(
+                "The first voucher number could not be shown: %s", exc, exc_info=True
+            )
 
         self.layout_controller.connect_signals(skip_load_estimate=True)
         self.layout_controller._wire_component_signals()
@@ -364,9 +339,6 @@ class EstimateEntryWidget(QWidget):
         self.voucher_edit.blockSignals(True)
         self.voucher_edit.setText(voucher_no)
         self.voucher_edit.blockSignals(False)
-
-    def populate_row(self, row_index: int, item_data: Mapping[str, object]) -> None:
-        self.table_controller._get_table_adapter().populate_row(row_index, item_data)
 
     def resizeEvent(self, event):
         self.layout_controller._auto_stretch_item_name()

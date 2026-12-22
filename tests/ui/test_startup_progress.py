@@ -6,6 +6,7 @@ import pytest
 from PySide6.QtCore import QTimer
 
 from silverestimate.controllers import startup_controller as startup_module
+from silverestimate.controllers.authentication import AuthenticationResult
 from silverestimate.controllers.startup_controller import (
     StartupController,
     StartupStatus,
@@ -13,7 +14,6 @@ from silverestimate.controllers.startup_controller import (
 from silverestimate.persistence import database_manager
 from silverestimate.persistence.database_manager import DatabaseManager
 from silverestimate.security import credential_store
-from silverestimate.services.auth_service import AuthenticationResult
 
 
 def test_startup_validation_is_responsive_and_attaches_on_the_ui_thread(

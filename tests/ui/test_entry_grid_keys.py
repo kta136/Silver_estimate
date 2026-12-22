@@ -85,9 +85,9 @@ class Grid:
 def grid(history_db, make_estimate_widget, qtbot, monkeypatch):
     history_db.add_item("PCS", "Per piece", 80, "PC", 5)
     widget = make_estimate_widget(history_db)
-    del widget.presenter.handle_item_code
+    del widget.table_controller.fill_from_code
     monkeypatch.setattr(
-        "silverestimate.ui.estimate_entry_workflow_controller.ItemSelectionDialog.exec",
+        "silverestimate.ui.estimate_entry_table_controller.ItemSelectionDialog.exec",
         lambda self: 0,
     )
     widget.resize(1366, 728)
@@ -235,7 +235,7 @@ def test_an_unknown_code_keeps_the_cursor_until_an_item_is_chosen(grid, monkeypa
         asked.append(code)
         return choice
 
-    monkeypatch.setattr(grid.widget, "prompt_item_selection", prompt)
+    monkeypatch.setattr(grid.widget.table_controller, "_choose_item", prompt)
     grid.press(Key.Key_Return)
     assert (asked, grid.at) == (["NOPE"], (0, COL_CODE))
     choice = {"code": "REG", "name": "REG", "purity": 90, "wage_rate": 10}

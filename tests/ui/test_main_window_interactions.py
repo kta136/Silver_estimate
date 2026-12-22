@@ -132,7 +132,7 @@ def test_estimate_actions_dock_in_menu_bar_only_while_estimate_shows(
         )
         assert estimate.toolbar.isVisible()
 
-        window.show_sales_report()
+        window.navigation_controller.show_sales_report()
         report = window.sales_report_widget
         qtbot.waitUntil(lambda: not report._loading)
         assert not strip.isVisible()
@@ -385,12 +385,10 @@ def test_main_window_startup_sets_up_estimate_view(main_window_fixture, qt_app, 
     assert live_rate.initialize_called is True
 
     # Main navigation wired (menu action created by controller).
-    assert hasattr(window, "_menu_estimate_action")
-    assert window._menu_estimate_action is not None
     # Screens carry a mark for the open one, so they have no icon to hide it.
-    assert window._menu_estimate_action.isCheckable()
-    assert window._menu_estimate_action.isChecked()
-    assert window._menu_estimate_action.icon().isNull()
+    assert window._view_estimate_action.isCheckable()
+    assert window._view_estimate_action.isChecked()
+    assert window._view_estimate_action.icon().isNull()
     assert not window.refresh_rate_action.icon().isNull()
     # Every destination appears in exactly one menu.
     labels = [
@@ -500,8 +498,8 @@ def test_user_entry_updates_totals_and_save_snapshot(main_window_fixture, qtbot)
 
     qtbot.waitUntil(lambda: table.rowCount() > 0, timeout=1500)
 
-    # Simulate entering an item code the way the presenter expects.
-    assert widget.presenter.handle_item_code(0, "RING001") is True
+    # Look the item up as typing its code does.
+    assert widget.table_controller.fill_from_code(0, "RING001") is True
     qtbot.waitUntil(
         lambda: table.get_cell_text(0, COL_CODE).strip().upper() == "RING001",
         timeout=1500,

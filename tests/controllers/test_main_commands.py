@@ -4,8 +4,8 @@ from typing import Any
 
 import pytest
 
+from silverestimate.controllers import main_commands
 from silverestimate.persistence.errors import StorageError
-from silverestimate.services import main_commands
 
 
 class _SignalStub:
@@ -280,7 +280,7 @@ def test_estimate_command_handles_errors(monkeypatch, command):
     assert _MessageBoxStub.critical_calls
 
 
-def test_save_and_data_reset_refresh_visible_sales_reports(monkeypatch):
+def test_a_data_reset_refreshes_a_sales_report_on_screen(monkeypatch):
     _install_stubs(monkeypatch)
     refreshed = []
     report = types.SimpleNamespace(
@@ -288,17 +288,14 @@ def test_save_and_data_reset_refresh_visible_sales_reports(monkeypatch):
     )
     window = types.SimpleNamespace(
         sales_report_widget=report,
-        estimate_widget=types.SimpleNamespace(
-            save_estimate=lambda: True, clear_form=lambda **kwargs: None
-        ),
+        estimate_widget=types.SimpleNamespace(clear_form=lambda **kwargs: None),
     )
     commands = _make_commands(window)
-    commands.save_estimate()
     commands._refresh_views_after_data_reset()
-    assert refreshed == [True, True]
+    assert refreshed == [True]
     report.isVisible = lambda: False
-    commands.save_estimate()
-    assert refreshed == [True, True]
+    commands._refresh_views_after_data_reset()
+    assert refreshed == [True]
 
 
 def test_delete_all_data_success_refreshes_views(monkeypatch):
@@ -367,9 +364,9 @@ def test_delete_all_data_cancelled_on_text_prompt(monkeypatch):
 
     commands = _make_commands(db_manager=_DB())
 
-    outcome = commands.delete_all_data()
+    commands.delete_all_data()
 
-    assert outcome.status is main_commands.MainCommandStatus.CANCELLED
+    assert _MessageBoxStub.critical_calls == []
     # Cancelling is the user's own choice; it needs no "Cancelled" message.
     assert _MessageBoxStub.information_calls == []
 
@@ -388,9 +385,9 @@ def test_delete_all_data_handles_drop_tables_failure(monkeypatch):
 
     commands = _make_commands(db_manager=_DB())
 
-    outcome = commands.delete_all_data()
+    commands.delete_all_data()
 
-    assert outcome.status is main_commands.MainCommandStatus.FAILED
+    assert _MessageBoxStub.information_calls == []
     [shown] = _MessageBoxStub.critical_calls
     assert "Nothing was changed." in shown[2]
     assert "disk is full" in shown[2]
@@ -551,9 +548,9 @@ def test_delete_all_estimates_handles_database_failure(monkeypatch):
 
     commands = _make_commands(db_manager=_DB())
 
-    outcome = commands.delete_all_estimates()
+    commands.delete_all_estimates()
 
-    assert outcome.status is main_commands.MainCommandStatus.FAILED
+    assert _MessageBoxStub.information_calls == []
     [shown] = _MessageBoxStub.critical_calls
     assert "Nothing was changed." in shown[2]
     assert "disk is full" in shown[2]
@@ -730,8 +727,8 @@ def test_delete_all_estimates_needs_the_typed_word(monkeypatch):
 
     commands = _make_commands(db_manager=_DB())
 
-    outcome = commands.delete_all_estimates()
+    commands.delete_all_estimates()
 
-    assert outcome.status is main_commands.MainCommandStatus.CANCELLED
+    assert _MessageBoxStub.critical_calls == []
     assert _MessageBoxStub.warning_calls[0][1]["action_label"] == "Delete All Estimates"
     assert _MessageBoxStub.information_calls == []

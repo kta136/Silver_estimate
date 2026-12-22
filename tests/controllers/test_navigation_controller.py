@@ -60,8 +60,6 @@ def test_show_estimate_switches_widget(monkeypatch):
     estimate_widget = object()
     main_window = types.SimpleNamespace(
         estimate_widget=estimate_widget,
-        nav_estimate_action=_ActionStub(),
-        _menu_estimate_action=_ActionStub(),
         _view_estimate_action=_ActionStub(),
     )
 
@@ -69,8 +67,6 @@ def test_show_estimate_switches_widget(monkeypatch):
     service.show_estimate()
 
     assert stack.current is estimate_widget
-    assert main_window.nav_estimate_action.checked is True
-    assert main_window._menu_estimate_action.checked is True
     assert main_window._view_estimate_action.checked is True
     assert message_box.calls == []
 
@@ -98,8 +94,6 @@ def test_show_item_master_lazy_creation(monkeypatch):
 
     main_window = types.SimpleNamespace(
         db=object(),
-        nav_item_master_action=_ActionStub(),
-        _menu_item_master_action=_ActionStub(),
         _view_item_master_action=_ActionStub(),
     )
 
@@ -112,7 +106,7 @@ def test_show_item_master_lazy_creation(monkeypatch):
     assert created["main_window"] is main_window
     assert stack.current is widget
     assert widget in stack.added
-    assert main_window.nav_item_master_action.checked is True
+    assert main_window._view_item_master_action.checked is True
     assert message_box.calls == []
 
 
@@ -136,8 +130,6 @@ def test_show_item_master_failure_shows_message(monkeypatch):
 
     main_window = types.SimpleNamespace(
         db=object(),
-        nav_item_master_action=_ActionStub(),
-        _menu_item_master_action=_ActionStub(),
         _view_item_master_action=_ActionStub(),
     )
 

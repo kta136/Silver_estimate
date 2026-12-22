@@ -10,6 +10,7 @@ from PySide6.QtCore import QDate, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
+from silverestimate.controllers import authentication
 from silverestimate.controllers import startup_controller as startup_module
 from silverestimate.controllers.startup_controller import (
     StartupController,
@@ -212,8 +213,8 @@ def smoke_environment(monkeypatch, settings_stub, tmp_path, qt_application_state
     monkeypatch.setattr(startup_module, "DB_PATH", str(db_path))
     monkeypatch.setattr(startup_module, "DatabaseManager", None, raising=False)
     monkeypatch.setattr(startup_module, "QMessageBox", _MessageBoxStub)
-    monkeypatch.setattr(auth_service, "LoginDialog", LoginDialog, raising=False)
-    monkeypatch.setattr(auth_service, "QMessageBox", _MessageBoxStub)
+    monkeypatch.setattr(authentication, "LoginDialog", LoginDialog)
+    monkeypatch.setattr(authentication, "QMessageBox", _MessageBoxStub)
     monkeypatch.setattr(
         "silverestimate.ui.estimate_entry_workflow_controller.QMessageBox",
         _MessageBoxStub,
@@ -588,7 +589,7 @@ def test_full_startup_smoke_with_seeded_database_and_screenshots(
         _wait_for(lambda: table.rowCount() > 0, qtbot)
         assert widget.voucher_edit.text() == "3"
 
-        assert widget.presenter.handle_item_code(0, "RING001") is True
+        assert widget.table_controller.fill_from_code(0, "RING001") is True
         _wait_for(
             lambda: table.get_cell_text(0, COL_CODE).strip().upper() == "RING001",
             qtbot,
@@ -627,7 +628,7 @@ def test_full_startup_smoke_with_seeded_database_and_screenshots(
         assert table.get_cell_text(0, COL_ITEM_NAME) == "Gold Ring"
         assert _cell_float(table.get_cell_text(0, COL_NET_WT)) == pytest.approx(9.5)
 
-        window.show_item_master()
+        window.navigation_controller.show_item_master()
         _wait_for(
             lambda: (
                 window.item_master_widget is not None
@@ -860,7 +861,7 @@ def test_history_menu_opens_real_dialog_and_loads_selected_estimate(
         qtbot.addWidget(window)
         _show_main_window_for_smoke(window, qtbot)
         if start_view == "item_master":
-            window.show_item_master()
+            window.navigation_controller.show_item_master()
             assert window.stack.currentWidget() is window.item_master_widget
 
         history_action = next(

@@ -11,14 +11,14 @@ from typing import TYPE_CHECKING, Optional, cast
 
 from PySide6.QtWidgets import QMessageBox, QWidget
 
+from silverestimate.controllers.authentication import (
+    AuthenticationResult,
+    run_authentication,
+)
 from silverestimate.infrastructure.app_constants import DB_PATH
 from silverestimate.security import credential_store
 from silverestimate.security.credential_store import CredentialStoreError
-from silverestimate.services.auth_service import (
-    AuthenticationResult,
-    perform_data_wipe,
-    run_authentication,
-)
+from silverestimate.services.auth_service import perform_data_wipe
 from silverestimate.ui.maintenance_progress import MaintenanceProgressDialog
 
 if TYPE_CHECKING:
@@ -79,29 +79,16 @@ class StartupController:
             if not silent:
                 self._logger.warning("Data wipe requested by operator")
             try:
-                if perform_data_wipe(
-                    db_path=DB_PATH,
-                    logger=self._logger,
-                    silent=silent,
-                    parent=self._parent,
-                ):
-                    if not silent:
-                        self._logger.info("Data wipe completed; exiting application")
-                    return StartupResult(status=StartupStatus.WIPED, silent_wipe=silent)
+                perform_data_wipe(db_path=DB_PATH, logger=self._logger, silent=silent)
+            except Exception as exc:
+                message = f"A critical error occurred during data wipe: {exc}"
                 if not silent:
-                    self._logger.critical("Data wipe failed")
-            except Exception as exc:  # pragma: no cover - UX fallback
-                if not silent:
-                    self._logger.critical(
-                        "Data wipe raised exception: %s", exc, exc_info=True
-                    )
-                QMessageBox.critical(
-                    self._parent,
-                    "Data Wipe Error",
-                    f"Failed to wipe data: {exc}\n\nThe application will now exit.",
-                )
+                    self._logger.critical(message, exc_info=True)
+                QMessageBox.critical(self._parent, "Data Wipe Error", message)
                 return StartupResult(status=StartupStatus.FAILED)
-            return StartupResult(status=StartupStatus.FAILED)
+            if not silent:
+                self._logger.info("Data wipe completed; exiting application")
+            return StartupResult(status=StartupStatus.WIPED, silent_wipe=silent)
 
         if auth_result is None:
             self._logger.info(

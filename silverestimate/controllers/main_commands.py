@@ -1,14 +1,12 @@
-"""Main window command helpers."""
+"""Commands of the main window that ask, act on the data and report."""
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
-from enum import Enum, auto
 from typing import TYPE_CHECKING, Optional, cast
 
 from PySide6.QtCore import QObject, QThread, Signal
-from PySide6.QtWidgets import QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from silverestimate.persistence.database_driver import ReadConnectionFactory
 from silverestimate.persistence.errors import StorageError
@@ -22,30 +20,6 @@ from silverestimate.ui.message_dialogs import (
 
 if TYPE_CHECKING:
     from silverestimate.persistence.database_manager import DatabaseManager
-
-
-class MainCommandStatus(Enum):
-    SUCCESS = auto()
-    STARTED = auto()
-    CANCELLED = auto()
-    FAILED = auto()
-
-
-@dataclass(frozen=True)
-class MainCommandOutcome:
-    status: MainCommandStatus
-    message: str = ""
-
-    @property
-    def succeeded(self) -> bool:
-        return self.status in {
-            MainCommandStatus.SUCCESS,
-            MainCommandStatus.STARTED,
-        }
-
-    @property
-    def cancelled(self) -> bool:
-        return self.status is MainCommandStatus.CANCELLED
 
 
 class _ItemCatalogExportWorker(QObject):
@@ -77,7 +51,7 @@ class _ItemCatalogExportWorker(QObject):
 
 
 class MainCommands(QObject):
-    """Encapsulate high-level commands triggered from the main window.
+    """Run the commands of the menus and Settings, and show how each ended.
 
     A QObject so that signals from worker threads reach its handlers on the UI
     thread; a plain object's handler runs on the sending object's thread.
@@ -102,8 +76,7 @@ class MainCommands(QObject):
         try:
             widget = getattr(self.main_window, "estimate_widget", None)
             if widget:
-                if widget.save_estimate():
-                    self._refresh_sales_report()
+                widget.save_estimate()
             else:
                 QMessageBox.information(
                     self.main_window,
@@ -138,12 +111,9 @@ class MainCommands(QObject):
             )
 
     # --- Data management ------------------------------------------------
-    def delete_all_data(self) -> MainCommandOutcome:
+    def delete_all_data(self) -> None:
         if not self._ensure_db():
-            return MainCommandOutcome(
-                MainCommandStatus.FAILED,
-                "Database connection is not available.",
-            )
+            return
 
         if not confirm_destructive(
             self._dialog_parent(),
@@ -160,7 +130,7 @@ class MainCommands(QObject):
             "Type DELETE to delete all data",
             "Delete All Data",
         ):
-            return MainCommandOutcome(MainCommandStatus.CANCELLED)
+            return
 
         try:
             try:
@@ -173,20 +143,15 @@ class MainCommands(QObject):
                         "The data could not be deleted. Nothing was changed.", exc
                     ),
                 )
-                return MainCommandOutcome(
-                    MainCommandStatus.FAILED,
-                    "Failed to delete all data (dropping tables failed).",
-                )
+                return
 
             self.db.setup_database()
             self._refresh_views_after_data_reset()
-            message = "All data has been deleted."
             QMessageBox.information(
                 self.main_window,
                 "All Data Deleted",
-                message,
+                "All data has been deleted.",
             )
-            return MainCommandOutcome(MainCommandStatus.SUCCESS, message)
         except Exception as exc:
             self.logger.error("Error deleting all data: %s", exc, exc_info=True)
             QMessageBox.critical(
@@ -194,22 +159,18 @@ class MainCommands(QObject):
                 "Data Not Deleted",
                 with_details("The data could not be deleted.", exc),
             )
-            return MainCommandOutcome(
-                MainCommandStatus.FAILED,
-                f"Failed to delete all data: {exc}",
-            )
 
-    def restore_item_catalog(self) -> MainCommandOutcome:
+    def restore_item_catalog(self) -> None:
         """Restore a native Silver Estimate item catalog backup."""
         if self._catalog_import_active:
-            return MainCommandOutcome(
-                MainCommandStatus.FAILED, "Catalog import is already running."
+            QMessageBox.information(
+                self.main_window,
+                "Catalog Restore Running",
+                "A catalog restore is already in progress.",
             )
+            return
         if not self._ensure_db():
-            return MainCommandOutcome(
-                MainCommandStatus.FAILED,
-                "Database connection is not available.",
-            )
+            return
 
         from silverestimate.services.item_catalog_transfer import (
             ITEM_CATALOG_FILE_FILTER,
@@ -223,7 +184,7 @@ class MainCommands(QObject):
             ITEM_CATALOG_FILE_FILTER,
         )
         if not file_path:
-            return MainCommandOutcome(MainCommandStatus.CANCELLED)
+            return
 
         confirmed, replace_existing = ask_with_option(
             self._dialog_parent(),
@@ -240,7 +201,7 @@ class MainCommands(QObject):
             action_label="Restore Catalog",
         )
         if not confirmed:
-            return MainCommandOutcome(MainCommandStatus.CANCELLED)
+            return
 
         self._catalog_import_active = True
         try:
@@ -259,7 +220,7 @@ class MainCommands(QObject):
                 "Restore Failed",
                 with_details("The item catalog could not be restored.", exc),
             )
-            return MainCommandOutcome(MainCommandStatus.FAILED, str(exc))
+            return
         finally:
             self._catalog_import_active = False
 
@@ -272,27 +233,20 @@ class MainCommands(QObject):
                     "Could not refresh item master after import: %s", exc
                 )
 
-        message = (
+        QMessageBox.information(
+            self.main_window,
+            "Restore Complete",
             "Item catalog restored.\n\n"
             f"Total records: {summary['total']}\n"
             f"Inserted: {summary['inserted']}\n"
             f"Updated: {summary['updated']}\n"
-            f"Deleted: {summary['deleted']}"
+            f"Deleted: {summary['deleted']}",
         )
-        QMessageBox.information(
-            self.main_window,
-            "Restore Complete",
-            message,
-        )
-        return MainCommandOutcome(MainCommandStatus.SUCCESS, message)
 
-    def create_item_catalog_backup(self) -> MainCommandOutcome:
+    def create_item_catalog_backup(self) -> None:
         """Create a native Silver Estimate item catalog backup."""
         if not self._ensure_db():
-            return MainCommandOutcome(
-                MainCommandStatus.FAILED,
-                "Database connection is not available.",
-            )
+            return
 
         from silverestimate.services.item_catalog_transfer import (
             ITEM_CATALOG_FILE_FILTER,
@@ -307,7 +261,7 @@ class MainCommands(QObject):
             ITEM_CATALOG_FILE_FILTER,
         )
         if not file_path:
-            return MainCommandOutcome(MainCommandStatus.CANCELLED)
+            return
 
         connection_factory = getattr(self.db, "open_read_connection", None)
         if not callable(connection_factory):
@@ -316,44 +270,35 @@ class MainCommands(QObject):
                 "Catalog Not Backed Up",
                 "The database is not available. Please restart the application.",
             )
-            return MainCommandOutcome(
-                MainCommandStatus.FAILED,
-                "Encrypted database connection not available.",
-            )
+            return
 
-        return self._start_item_catalog_export_worker(
+        self._start_item_catalog_export_worker(
             connection_factory=cast(ReadConnectionFactory, connection_factory),
             file_path=ensure_catalog_file_suffix(file_path),
         )
 
-    def delete_vouchers_by_range(self) -> MainCommandOutcome:
-        from PySide6.QtWidgets import QApplication
-
-        from silverestimate.services.voucher_deletion import VoucherDeletionController
+    def delete_vouchers_by_range(self) -> None:
+        from silverestimate.controllers.voucher_deletion import (
+            VoucherDeletionController,
+        )
         from silverestimate.ui.voucher_range_deletion_dialog import (
             VoucherRangeDeletionDialog,
         )
 
         if not self._ensure_db():
-            return MainCommandOutcome(
-                MainCommandStatus.FAILED, "Database is unavailable."
-            )
+            return
         dialog = VoucherRangeDeletionDialog(
             VoucherDeletionController(self.db, self.main_window),
-            QApplication.activeModalWidget() or self.main_window,
+            self._dialog_parent(),
         )
         try:
             dialog.exec()
         finally:
             dialog.deleteLater()
-        return MainCommandOutcome(MainCommandStatus.SUCCESS)
 
-    def delete_all_estimates(self) -> MainCommandOutcome:
+    def delete_all_estimates(self) -> None:
         if not self._ensure_db():
-            return MainCommandOutcome(
-                MainCommandStatus.FAILED,
-                "Database connection is not available.",
-            )
+            return
 
         if not confirm_destructive(
             self._dialog_parent(),
@@ -370,25 +315,23 @@ class MainCommands(QObject):
             "Type DELETE to delete every estimate",
             "Delete All Estimates",
         ):
-            return MainCommandOutcome(MainCommandStatus.CANCELLED)
+            return
 
         try:
             self.db.delete_all_estimates()
         except StorageError as exc:
-            message = with_details(
-                "The estimates could not be deleted. Nothing was changed.", exc
-            )
             QMessageBox.critical(
                 self.main_window,
                 "Estimates Not Deleted",
-                message,
+                with_details(
+                    "The estimates could not be deleted. Nothing was changed.", exc
+                ),
             )
-            return MainCommandOutcome(MainCommandStatus.FAILED, message)
-        message = "All estimates have been deleted."
+            return
         QMessageBox.information(
             self.main_window,
             "All Estimates Deleted",
-            message,
+            "All estimates have been deleted.",
         )
         widget = getattr(self.main_window, "estimate_widget", None)
         if widget:
@@ -398,22 +341,20 @@ class MainCommands(QObject):
                 self.logger.error(
                     "Error clearing estimate form: %s", form_exc, exc_info=True
                 )
-        return MainCommandOutcome(MainCommandStatus.SUCCESS, message)
 
     def _start_item_catalog_export_worker(
         self,
         *,
         connection_factory: ReadConnectionFactory,
         file_path: str,
-    ) -> MainCommandOutcome:
-        if getattr(self, "_catalog_export_thread", None) is not None:
-            message = "A catalog backup is already in progress."
+    ) -> None:
+        if self._catalog_export_thread is not None:
             QMessageBox.information(
                 self.main_window,
                 "Catalog Backup Running",
-                message,
+                "A catalog backup is already in progress.",
             )
-            return MainCommandOutcome(MainCommandStatus.CANCELLED, message)
+            return
 
         worker = _ItemCatalogExportWorker(
             connection_factory=connection_factory, file_path=file_path
@@ -431,10 +372,6 @@ class MainCommands(QObject):
         self._catalog_export_worker = worker
         self._catalog_export_thread = thread
         thread.start()
-        return MainCommandOutcome(
-            MainCommandStatus.STARTED,
-            "Item catalog backup started.",
-        )
 
     def _on_item_catalog_export_finished(self, exported_count: int) -> None:
         QMessageBox.information(
@@ -457,8 +394,6 @@ class MainCommands(QObject):
     # --- Helpers --------------------------------------------------------
     def _dialog_parent(self):
         """The open dialog (Settings) if there is one, else the main window."""
-        from PySide6.QtWidgets import QApplication
-
         return QApplication.activeModalWidget() or self.main_window
 
     def _typed_delete(self, title: str, heading: str, action_label: str) -> bool:

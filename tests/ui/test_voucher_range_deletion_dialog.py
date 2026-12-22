@@ -7,14 +7,14 @@ import pytest
 from PySide6.QtCore import QDate
 from PySide6.QtWidgets import QMessageBox
 
+from silverestimate.controllers import voucher_deletion as service
+from silverestimate.controllers.voucher_deletion import VoucherDeletionController
 from silverestimate.domain.voucher_deletion import (
     VoucherDeletionPreview,
     VoucherDeletionRange,
     VoucherDeletionResult,
     VoucherDeletionRow,
 )
-from silverestimate.services import voucher_deletion as service
-from silverestimate.services.voucher_deletion import VoucherDeletionController
 from silverestimate.ui.voucher_range_deletion_dialog import VoucherRangeDeletionDialog
 from tests.integration.test_voucher_range_deletion import bar, voucher
 from tests.ui.test_history_safeguards import _draft, history_db
@@ -173,37 +173,6 @@ def test_deletion_error_is_visible_and_not_retryable_without_review(
     assert not dialog.delete_button.isEnabled() and dialog._preview is None
 
 
-def test_settings_range_button_uses_injected_command(qtbot, settings_stub):
-    from silverestimate.services.main_commands import (
-        MainCommandOutcome,
-        MainCommandStatus,
-    )
-    from silverestimate.ui.settings_data_page import (
-        DataManagementActions,
-        DataManagementPage,
-        SettingsDataController,
-    )
-
-    calls = []
-
-    def delete_range():
-        calls.append(True)
-        return MainCommandOutcome(MainCommandStatus.SUCCESS)
-
-    def unexpected():
-        raise AssertionError("Only the range deletion may run.")
-
-    actions = DataManagementActions(
-        *(unexpected for _ in range(4)),
-        delete_vouchers_by_range=delete_range,
-        close_after_restore=unexpected,
-    )
-    page = DataManagementPage(SettingsDataController(lambda: None, actions))
-    qtbot.addWidget(page)
-    page.delete_range_button.click()
-    assert calls == [True]
-
-
 def test_real_preview_and_deletion_use_worker_connections(
     qtbot, history_db, monkeypatch
 ):
@@ -346,7 +315,7 @@ def test_postcommit_view_error_reports_deletion_as_completed(qtbot, history_db):
 def test_main_command_opens_and_disposes_range_dialog(qtbot, monkeypatch):
     from PySide6.QtWidgets import QWidget
 
-    from silverestimate.services.main_commands import MainCommands
+    from silverestimate.controllers.main_commands import MainCommands
     from silverestimate.ui import voucher_range_deletion_dialog as module
 
     calls = []
@@ -365,7 +334,7 @@ def test_main_command_opens_and_disposes_range_dialog(qtbot, monkeypatch):
     qtbot.addWidget(host)
     database = object()
     monkeypatch.setattr(module, "VoucherRangeDeletionDialog", Dialog)
-    assert MainCommands(host, database).delete_vouchers_by_range().succeeded
+    MainCommands(host, database).delete_vouchers_by_range()
     assert calls[0][0].database is database
     assert calls[0][0].main_window is calls[0][1] is host
     assert calls[1:] == ["opened", "disposed"]

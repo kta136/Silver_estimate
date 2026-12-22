@@ -72,29 +72,30 @@ def test_capture_numbers_rows_and_leaves_empty_rows_without_identity():
         EstimateEntrySnapshot.capture([{"code": "A"}], silver_rate=75)
 
 
-def test_save_service_runs_with_ui_and_presenter_imports_blocked():
+def test_save_service_runs_with_ui_imports_blocked():
     script = """
 import importlib.abc
 import sys
 class RejectPresentation(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.startswith(('PySide6', 'silverestimate.ui', 'silverestimate.presenter')):
+        if fullname.startswith(('PySide6', 'silverestimate.ui', 'silverestimate.controllers')):
             raise AssertionError('Application imported presentation: ' + fullname)
 sys.meta_path.insert(0, RejectPresentation())
-from silverestimate.domain.estimate_entry import EstimateEntryRowState, EstimateEntrySnapshot, SaveOutcome
+from silverestimate.domain.estimate_entry import EstimateEntryRowState, EstimateEntrySnapshot
+from silverestimate.domain.estimate_save import EstimateSaveResult
 from silverestimate.services.estimate_entry_persistence import EstimateEntryPersistenceService
 row = EstimateEntryRowState(code='REG', name='Regular', gross=10, net_weight=10, purity=90, fine_weight=9, wage_amount=100, wage_rate=10, line_key='stable')
-class Saver:
+class Database:
     def __init__(self):
-        self.calls = []
-    def save_estimate(self, payload):
-        self.calls.append(payload)
-        return SaveOutcome(True, 'saved')
-saver = Saver()
+        self.saves = []
+    def save_estimate_atomic(self, voucher_no, *args, **identity):
+        self.saves.append(voucher_no)
+        return EstimateSaveResult()
+database = Database()
 service = EstimateEntryPersistenceService(EstimateEntrySnapshot((row,), 100))
-outcome, prepared = service.execute_save(voucher_no='1', date='2026-09-06', note='', save=saver.save_estimate)
+outcome, prepared = service.execute_save(voucher_no='1', date='2026-09-06', note='', database=database)
 assert outcome.success
-assert saver.calls == [prepared.payload]
+assert database.saves == [prepared.payload.voucher_no]
 assert prepared.payload.totals['net_fine'] == 9
 """
     result = subprocess.run(

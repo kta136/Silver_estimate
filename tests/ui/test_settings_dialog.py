@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
 
 from silverestimate.infrastructure.settings import SettingsKey, get_app_settings
 from silverestimate.security import credential_store
-from silverestimate.services.main_commands import MainCommandOutcome, MainCommandStatus
 from silverestimate.ui.application_theme import apply_light_application_theme
 from silverestimate.ui.settings_dialog import SettingsDialog
 from silverestimate.ui.themed_controls import (
@@ -50,18 +49,16 @@ class _MessageBoxStub:
         return None
 
 
-def _cancelled() -> MainCommandOutcome:
-    return MainCommandOutcome(MainCommandStatus.CANCELLED)
-
-
 def _make_main_window(estimate_layout, *, db=None):
     return types.SimpleNamespace(
         estimate_widget=types.SimpleNamespace(layout_controller=estimate_layout),
-        show_catalog_restore_dialog=_cancelled,
-        show_catalog_backup_dialog=_cancelled,
-        delete_all_estimates=_cancelled,
-        delete_vouchers_by_range=_cancelled,
-        delete_all_data=_cancelled,
+        commands=types.SimpleNamespace(
+            restore_item_catalog=lambda: None,
+            create_item_catalog_backup=lambda: None,
+            delete_all_estimates=lambda: None,
+            delete_vouchers_by_range=lambda: None,
+            delete_all_data=lambda: None,
+        ),
         close_after_restore=lambda: None,
         reconfigure_live_rate_from_settings=lambda: None,
         db=db or object(),

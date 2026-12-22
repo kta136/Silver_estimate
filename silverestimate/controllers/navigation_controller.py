@@ -45,11 +45,7 @@ class NavigationController:
             return
         if not self._switch_widget(widget):
             return
-        self._sync_actions(
-            nav=getattr(self._main_window, "nav_estimate_action", None),
-            menu=getattr(self._main_window, "_menu_estimate_action", None),
-            view=getattr(self._main_window, "_view_estimate_action", None),
-        )
+        self._mark_open("_view_estimate_action")
 
     def show_item_master(self) -> None:
         widget = getattr(self._main_window, "item_master_widget", None)
@@ -74,11 +70,7 @@ class NavigationController:
                 return
         if not self._switch_widget(widget):
             return
-        self._sync_actions(
-            nav=getattr(self._main_window, "nav_item_master_action", None),
-            menu=getattr(self._main_window, "_menu_item_master_action", None),
-            view=getattr(self._main_window, "_view_item_master_action", None),
-        )
+        self._mark_open("_view_item_master_action")
 
     def show_silver_bars(self, list_id: int | None = None) -> None:
         """Open the Silver Bars screen, building it only now.
@@ -113,9 +105,7 @@ class NavigationController:
             if created:
                 self._discard_silver_bars()
             return
-        self._sync_actions(
-            view=getattr(self._main_window, "_view_silver_bars_action", None)
-        )
+        self._mark_open("_view_silver_bars_action")
         if list_id is not None:
             widget.open_list(list_id)
 
@@ -163,9 +153,7 @@ class NavigationController:
             return
         if already_current:
             widget.refresh()
-        self._sync_actions(
-            view=getattr(self._main_window, "_view_sales_report_action", None)
-        )
+        self._mark_open("_view_sales_report_action")
 
     def open_sales_voucher(self, voucher_no: str) -> None:
         widget = getattr(self._main_window, "estimate_widget", None)
@@ -245,13 +233,11 @@ class NavigationController:
             self._discard_silver_bars()
         return True
 
-    def _sync_actions(self, *, nav=None, menu=None, view=None) -> None:
-        for action in (nav, menu, view):
-            try:
-                if action is not None:
-                    action.setChecked(True)
-            except Exception as exc:
-                self._logger.debug("Failed to sync navigation action state: %s", exc)
+    def _mark_open(self, view_action: str) -> None:
+        """Move the View menu's mark, once the menus have been built."""
+        action = getattr(self._main_window, view_action, None)
+        if action is not None:
+            action.setChecked(True)
 
     def _ensure_db(self) -> bool:
         if not self._db:
@@ -314,15 +300,6 @@ class NavigationController:
             return
         self.show_estimate()
         widget.clear_form()
-
-    def delete_all_data(self):
-        return self._commands.delete_all_data()
-
-    def delete_all_estimates(self):
-        return self._commands.delete_all_estimates()
-
-    def delete_vouchers_by_range(self):
-        return self._commands.delete_vouchers_by_range()
 
     # --- Builders ------------------------------------------------------
 
@@ -451,8 +428,6 @@ class NavigationController:
         help_menu.addAction(about_action)
 
         # Handles used to mark the open screen.
-        window._menu_estimate_action = view_estimate_action
-        window._menu_item_master_action = view_item_master_action
         window._view_estimate_action = view_estimate_action
         window._view_item_master_action = view_item_master_action
         window._view_sales_report_action = view_sales_report_action

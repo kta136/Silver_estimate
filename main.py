@@ -175,16 +175,8 @@ def main() -> int:
         _restore_frozen_qapplication()
 
     from silverestimate.infrastructure.application import ApplicationBuilder
-    from silverestimate.infrastructure.main_window_runtime import (
-        create_main_window,
-        preload_post_auth_runtime,
-    )
 
-    builder = ApplicationBuilder(
-        main_window_factory=create_main_window,
-        startup_preloader=preload_post_auth_runtime,
-    )
-    return builder.run()
+    return ApplicationBuilder().run()
 
 
 def _run_entrypoint() -> int:

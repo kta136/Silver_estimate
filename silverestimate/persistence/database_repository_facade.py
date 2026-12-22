@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any
 
 from silverestimate.domain.voucher_deletion import (
     VoucherDeletionPreview,
-    VoucherDeletionRange,
     VoucherDeletionResult,
 )
 
@@ -84,11 +83,6 @@ class DatabaseRepositoryFacadeMixin:
 
     def delete_all_estimates(self):
         return self.estimates_repo.delete_all_estimates()
-
-    def preview_voucher_deletion(
-        self, criteria: VoucherDeletionRange
-    ) -> VoucherDeletionPreview:
-        return self.estimates_repo.preview_voucher_deletion(criteria)
 
     def delete_voucher_range(
         self, preview: VoucherDeletionPreview

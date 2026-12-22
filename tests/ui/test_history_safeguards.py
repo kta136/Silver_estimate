@@ -75,6 +75,7 @@ def test_saved_entry_and_history_totals_include_both_balances(
 ):
     from silverestimate.services.estimate_entry_persistence import (
         EstimateEntryPersistenceService,
+        load_saved_estimate,
     )
 
     widget = make_estimate_widget(history_db)
@@ -111,7 +112,7 @@ def test_saved_entry_and_history_totals_include_both_balances(
         voucher_no="1",
         date="2026-09-05",
         note="Balances",
-        save=widget.presenter.save_estimate,
+        database=history_db,
     )
     assert outcome.success
     expected = ((6 + balance_silver) * rate if rate > 0 else 0) + 80 + balance_amount
@@ -124,8 +125,8 @@ def test_saved_entry_and_history_totals_include_both_balances(
             history_db.get_estimate_by_voucher("1")["header"]["last_balance_silver"]
             == balance_silver
         )
-        loaded = widget.presenter.load_estimate("1")
-        assert widget.apply_loaded_estimate(loaded)
+        loaded = load_saved_estimate(history_db, "1")
+        assert widget.workflow_controller.apply_loaded_estimate(loaded)
         assert _snapshot_totals(widget).grand_total == pytest.approx(expected)
     finally:
         dialog.close()

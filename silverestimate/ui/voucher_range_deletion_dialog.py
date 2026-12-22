@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -26,7 +28,6 @@ from silverestimate.domain.voucher_deletion import (
     VoucherDeletionRange,
     VoucherDeletionRow,
 )
-from silverestimate.services.voucher_deletion import VoucherDeletionController
 from silverestimate.ui.display_formatting import count_label, format_display_date
 from silverestimate.ui.message_dialogs import confirm_destructive, with_details
 from silverestimate.ui.modern_components import (
@@ -36,6 +37,9 @@ from silverestimate.ui.modern_components import (
 from silverestimate.ui.screen_widgets import SCREEN_QSS, OptionGroup
 from silverestimate.ui.shared_screen_theme import build_management_screen_stylesheet
 from silverestimate.ui.themed_controls import ThemedDateEdit
+
+if TYPE_CHECKING:
+    from silverestimate.controllers.voucher_deletion import VoucherDeletionController
 
 _DELETE_LABEL = "Delete Vouchers..."
 

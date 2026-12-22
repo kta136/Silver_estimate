@@ -7,8 +7,9 @@ import sys
 import threading
 import traceback
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from PySide6.QtCore import QLockFile, Qt, QTimer, qInstallMessageHandler
 from PySide6.QtGui import QIcon
@@ -33,17 +34,19 @@ if TYPE_CHECKING:
 
     from silverestimate.persistence.database_manager import DatabaseManager
 
-    MainWindowFactory = Callable[..., QMainWindow]
-else:
-    MainWindowFactory = Callable[..., Any]
-
 
 APP_USER_MODEL_ID = "com.silverestimate.app"
 APP_LOG_NAME = "silver_app"
-
-
-class StartupError(RuntimeError):
-    """Raised when the main window cannot complete initialization."""
+# Imported in the background while the password is typed.
+MODULES_NEEDED_AFTER_SIGN_IN = (
+    "silverestimate.persistence.database_manager",
+    "silverestimate.controllers.live_rate_controller",
+    "silverestimate.controllers.main_commands",
+    "silverestimate.controllers.navigation_controller",
+    "silverestimate.services.settings_service",
+    "silverestimate.ui.estimate_entry",
+    "silverestimate.ui.main_window",
+)
 
 
 @dataclass
@@ -78,28 +81,11 @@ class ApplicationContext:
 class ApplicationBuilder:
     """Coordinate logging, Qt bootstrapping, authentication, and window creation."""
 
-    def __init__(
-        self,
-        *,
-        main_window_factory: MainWindowFactory,
-        startup_preloader: Callable[[], None],
-    ) -> None:
-        self._main_window_factory = main_window_factory
-        self._startup_preloader = startup_preloader
-
     def run(self) -> int:
         """Build and execute the application, returning an exit code."""
         context = ApplicationContext()
         try:
             return self._run(context)
-        except StartupError as exc:
-            logger = context.logger or logging.getLogger(__name__)
-            logger.critical("Failed to initialize main window: %s", exc, exc_info=True)
-            self._show_message_box(
-                "Initialization Error",
-                str(exc),
-            )
-            return 1
         except Exception as exc:
             self._handle_unexpected_exception(context, exc)
             return 1
@@ -121,13 +107,12 @@ class ApplicationBuilder:
         if not self._acquire_instance_lock(context):
             return 0
         self._schedule_startup_preload(context)
-        db_manager, early_exit = self._authenticate(context)
-        if early_exit is not None:
-            return early_exit
-        context.main_window = self._main_window_factory(
-            db_manager=db_manager,
-            logger=context.logger,
-        )
+        database = self._authenticate(context)
+        if isinstance(database, int):
+            return database
+        from silverestimate.ui.main_window import MainWindow
+
+        context.main_window = MainWindow(database, context.logger, defer_runtime=True)
         return self._enter_event_loop(context)
 
     def _acquire_instance_lock(self, context: ApplicationContext) -> bool:
@@ -161,7 +146,8 @@ class ApplicationBuilder:
 
         def run_preloader() -> None:
             try:
-                self._startup_preloader()
+                for module in MODULES_NEEDED_AFTER_SIGN_IN:
+                    import_module(module)
             except Exception as exc:
                 if context.logger:
                     context.logger.debug(
@@ -251,9 +237,8 @@ class ApplicationBuilder:
             if context.logger:
                 context.logger.debug("Failed to set application icon: %s", exc)
 
-    def _authenticate(
-        self, context: ApplicationContext
-    ) -> tuple[Optional["DatabaseManager"], Optional[int]]:
+    def _authenticate(self, context: ApplicationContext) -> DatabaseManager | int:
+        """Return the opened database, or the exit code when there is none."""
         from silverestimate.controllers.startup_controller import (
             StartupController,
             StartupStatus,
@@ -266,24 +251,24 @@ class ApplicationBuilder:
         if result.status is StartupStatus.CANCELLED:
             if context.logger:
                 context.logger.info("Authentication cancelled by user. Exiting.")
-            return None, 0
+            return 0
 
         if result.status is StartupStatus.WIPED:
             if context.logger and not result.silent_wipe:
                 context.logger.info("Data wipe completed. Exiting.")
-            return None, 0
+            return 0
 
         if result.status is not StartupStatus.OK or result.db is None:
             if context.logger:
                 context.logger.critical(
                     "Startup failed during authentication or database initialization."
                 )
-            return None, 1
+            return 1
 
         context.db_manager = result.db
         if context.logger:
             context.logger.info("Authentication successful, initializing main window")
-        return result.db, None
+        return result.db
 
     def _enter_event_loop(self, context: ApplicationContext) -> int:
         if not context.app or not context.main_window:

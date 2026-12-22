@@ -7,9 +7,8 @@ database. Windows 10/11 is the supported packaged platform; macOS and Linux are
 lint/type development environments.
 
 ```text
-Qt views and dialogs
-  -> narrow widget command/view APIs / explicit controllers / presenter
-  -> domain and application services
+Qt views and dialogs, and the controllers that open them
+  -> domain and application services, which never open a window
   -> role-specific repositories
        -> query repositories
        -> command repositories
@@ -65,12 +64,15 @@ outcome is uncertain. Duplicate page/command submissions are rejected.
 
 ## UI and controller boundaries
 
-- `EstimateEntryWidget` is a `QWidget` that explicitly owns workflow, layout, table, and totals controllers. Application commands are explicit and the widget satisfies `EstimateEntryView` without a cast. Entry layout/table/totals/workflow controllers and recovery use a checked `EstimateEntryWidget` host; layout-created controls have concrete Qt types, and the former catch-all `__getattr__` is removed. Cross-controller calls name the target controller. Optional-member checks (`union-attr`) are enabled for this area.
+- `domain/`, `persistence/`, `security/` and `services/` never import `ui/`, `controllers/` or `PySide6.QtWidgets`; `tests/unit/test_architecture_boundaries.py` checks it. A service raises or returns what happened, and the controller or screen that called it tells the user.
+- `controllers/` holds what opens windows for the whole app: sign-in (`authentication.py`), start-up, navigation, live rates, deleting vouchers by range, and `MainCommands`, which menus and the Settings buttons call directly. A command shows its own messages and returns nothing.
+- `ApplicationBuilder` opens the database and creates `MainWindow`, which builds its own commands, controllers and entry screen after it is first shown.
+- `EstimateEntryWidget` is a `QWidget` that explicitly owns workflow, layout, table, and totals controllers. The workflow controller loads, saves, renumbers and deletes estimates; the table controller looks items up. Both ask the database directly. Entry layout/table/totals/workflow controllers and recovery use a checked `EstimateEntryWidget` host; layout-created controls have concrete Qt types, and the former catch-all `__getattr__` is removed. Cross-controller calls name the target controller. Optional-member checks (`union-attr`) are enabled for this area.
 - `SilverBarDialog` provides a keyboard list workspace with immediate atomic membership changes and focused load, optimization, print, and UI controllers. Ctrl+P submits a full immutable list snapshot for printing, atomically issues that same snapshot, and resets to fresh weight entry. `SilverBarHistoryDialog` unifies active/issued lists and individual bars, using separate latest-request runners for list search, bar search, and full list details. Issued contents, reprinting, and reopening share one detail page. The old assignment/transfer UI and controller facade are removed.
 - `LatestRequestRunner[RequestT, ResultT]` owns one persistent worker, a monotonically increasing generation, cooperative cancellation, and at most one pending replacement request. Only the latest generation may deliver a result.
 - SQLite background work uses a connection owned by its worker thread and a progress handler bound to the cancellation event.
 - Printing is described under [Printing](#printing).
-- `SettingsDialog` is a navigation, dirty-state, validation, apply/defaults, and accept/reject coordinator over independent appearance, live-rate, printing, data-management, logging/diagnostics, and security pages. Pages do not depend on `MainWindow`: typed controllers use narrow callbacks and database protocols, `PasswordChangeService` owns credential staging and SQLCipher rekey orchestration, and maintenance/diagnostics commands return explicit success/cancel/failure outcomes.
+- `SettingsDialog` is a navigation, dirty-state, validation, apply/defaults, and accept/reject coordinator over independent appearance, live-rate, printing, data-management, logging/diagnostics, and security pages. Pages do not depend on `MainWindow`: typed controllers use narrow callbacks and database protocols, `PasswordChangeService` owns credential staging and SQLCipher rekey orchestration, and database backup and restore return explicit success or failure outcomes.
 - `ApplicationSettings` is the sole production `QSettings` interpreter. `SettingsKey` centralizes the schema, typed readers normalize values and enforce ranges, and ordered forward migrations advance `meta/settings_schema_version`. Production controllers never receive raw keys or Qt-shaped return values.
 - Shared display helpers keep user-facing dates in `DD/MM/YYYY` form and currency in Indian-grouped rupees across models and history dialogs.
 - History and management tables use shared dense-table styling and explicit empty states; settings surfaces saved/unsaved feedback without controller compatibility aliases.
@@ -80,17 +82,16 @@ Views cancel work, disconnect delivery, and let workers exit normally during shu
 ## Estimate application data
 
 `domain/estimate_entry.py` owns the frozen row, calculation-state, save/load and
-save-outcome data classes. The presenter re-exports the save and load classes;
-application code imports from the domain.
+save-outcome data classes.
 
 Before save or current-entry preview, the workflow passes the rows on screen to
 `EstimateEntrySnapshot.capture()`. It numbers the rows, assigns stable line keys,
 and captures a tuple of frozen rows and numeric inputs. Subsequent
 screen edits cannot change that request. `EstimateEntryPersistenceService` consumes
-only this snapshot and a `save` function taking the payload; it imports no UI or
-presenter modules. It validates rows and totals before calling `save` once. The
-workflow passes the presenter's `save_estimate`; the presenter calls the database
-directly and owns the save outcome; the database owns the atomic transaction.
+only this snapshot and the database; it imports no UI. It validates rows and
+totals before saving once through `store_estimate`, which also words the outcome.
+The database owns the atomic transaction. `load_saved_estimate` reads an estimate
+back; a line it cannot read stops the opening, because the next save would drop it.
 
 This is an incremental contract improvement. Native entry controllers remain
 coupled to their Qt widget, while the application save input is independent of Qt.

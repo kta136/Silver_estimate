@@ -20,9 +20,11 @@ from PySide6.QtWidgets import (
 from silverestimate.domain.estimate_entry import (
     EstimateEntryRowState,
     EstimateEntrySnapshot,
+    LoadedEstimate,
+    SaveItem,
+    SaveOutcome,
 )
-from silverestimate.persistence.errors import RefusedError
-from silverestimate.presenter import LoadedEstimate, SaveItem, SaveOutcome
+from silverestimate.persistence.errors import RefusedError, StorageError
 from silverestimate.ui import estimate_entry_workflow_controller as workflow_module
 from silverestimate.ui.estimate_entry_workflow_controller import (
     EstimateEntryWorkflowController,
@@ -161,7 +163,6 @@ class _Host(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.logger = logging.getLogger("test.workflow")
-        self.presenter = None
         self.main_window = types.SimpleNamespace()
         self.db_manager = object()
         self.initializing = False
@@ -297,13 +298,22 @@ def workflow_host(qt_app, monkeypatch):  # noqa: ARG001
     host.deleteLater()
 
 
-def test_load_estimate_success_reports_status_and_enables_delete(
-    workflow_host, monkeypatch
-):
+def _saved(monkeypatch, loaded):
+    """What the database holds under any number: an estimate, None or an error."""
+
+    def load(_database, _voucher_no):
+        if isinstance(loaded, Exception):
+            raise loaded
+        return loaded
+
+    monkeypatch.setattr(workflow_module, "load_saved_estimate", load)
+
+
+def test_load_estimate_shows_the_saved_estimate(workflow_host, monkeypatch):
     host, controller = workflow_host
     loaded = object()
     host.voucher_edit.setText("V101")
-    host.presenter = types.SimpleNamespace(load_estimate=lambda voucher_no: loaded)
+    _saved(monkeypatch, loaded)
     monkeypatch.setattr(
         workflow_module.EstimateEntryWorkflowController,
         "apply_loaded_estimate",
@@ -312,14 +322,15 @@ def test_load_estimate_success_reports_status_and_enables_delete(
 
     controller.load_estimate()
 
-    assert host.status_calls[0] == ("Loading estimate V101...", 2000)
-    assert host.status_calls[-1] == ("Estimate V101 loaded successfully.", 3000)
+    assert host.status_calls == [("Loading estimate V101...", 2000)]
+    assert host.notifications == []
 
 
-def test_load_estimate_not_found_preserves_current_entry(workflow_host):
+def test_load_estimate_not_found_preserves_current_entry(workflow_host, monkeypatch):
     host, controller = workflow_host
+    host.set_voucher_number("OPEN")
     host.voucher_edit.setText("MISS1")
-    host.presenter = types.SimpleNamespace(load_estimate=lambda voucher_no: None)
+    _saved(monkeypatch, None)
     host.delete_estimate_button.setEnabled(True)
 
     controller.load_estimate()
@@ -327,22 +338,21 @@ def test_load_estimate_not_found_preserves_current_entry(workflow_host):
     assert host._estimate_loaded is False
     assert host.delete_estimate_button.isEnabled() is True
     assert host.opened_cells == []
+    assert host.voucher_edit.text() == "OPEN"
     # Shown to the user, not only written to a status line nobody sees.
     assert host.notifications[-1] == "No estimate MISS1. Your current entry was kept."
     assert host.notification_levels[-1] == "warning"
 
 
-def test_load_estimate_reports_error_status(workflow_host):
+def test_load_estimate_reports_error_status(workflow_host, monkeypatch):
     host, controller = workflow_host
+    host.set_voucher_number("OPEN")
     host.voucher_edit.setText("ERR1")
-    host.presenter = types.SimpleNamespace(
-        load_estimate=lambda voucher_no: (_ for _ in ()).throw(
-            RuntimeError("load boom")
-        )
-    )
+    _saved(monkeypatch, RuntimeError("load boom"))
 
     controller.load_estimate()
 
+    assert host.voucher_edit.text() == "OPEN"
     assert host.notifications[-1] == "Estimate ERR1 could not be opened: load boom"
     assert host.notification_levels[-1] == "error"
 
@@ -393,22 +403,11 @@ def test_save_estimate_requires_voucher_number(workflow_host):
     assert host.voucher_edit.focused is True
 
 
-def test_save_estimate_returns_when_presenter_missing(workflow_host):
-    host, controller = workflow_host
-    host.voucher_edit.setText("S003")
-
-    controller.save_estimate()
-
-    assert ("Saving estimate S003...", 2000) not in host.status_calls
-
-
 def test_save_estimate_handles_exception(workflow_host, monkeypatch):
     host, controller = workflow_host
     host.voucher_edit.setText("S004")
     controller._capture_snapshot = lambda: EstimateEntrySnapshot((), 0.0)
-    host.presenter = types.SimpleNamespace(
-        save_estimate=lambda payload: None, estimate_exists=lambda voucher_no: False
-    )
+    host.db_manager = types.SimpleNamespace(estimate_exists=lambda voucher_no: False)
 
     class _ServiceStub:
         def __init__(self, snapshot):
@@ -436,9 +435,7 @@ def test_save_estimate_failure_shows_critical(workflow_host, monkeypatch):
     host, controller = workflow_host
     host.voucher_edit.setText("S002")
     controller._capture_snapshot = lambda: EstimateEntrySnapshot((), 0.0)
-    host.presenter = types.SimpleNamespace(
-        save_estimate=lambda payload: None, estimate_exists=lambda voucher_no: False
-    )
+    host.db_manager = types.SimpleNamespace(estimate_exists=lambda voucher_no: False)
 
     class _ServiceStub:
         def __init__(self, snapshot):
@@ -473,12 +470,14 @@ def test_delete_current_estimate_success_clears_form(workflow_host, monkeypatch)
     host, controller = workflow_host
     host.set_voucher_number("DEL1")
     host._estimate_loaded = True
-    host.presenter = types.SimpleNamespace(delete_estimate=lambda voucher_no: None)
+    deleted = []
+    host.db_manager = types.SimpleNamespace(delete_single_estimate=deleted.append)
     host.clear_calls = []
     controller.clear_form = lambda confirm=False: host.clear_calls.append(confirm)
 
     controller.delete_current_estimate()
 
+    assert deleted == ["DEL1"]
     assert host.clear_calls == [False]
     assert host.status_calls[-1] == ("Estimate DEL1 deleted.", 3000)
 
@@ -495,7 +494,7 @@ def test_delete_current_estimate_failure_shows_warning(workflow_host, monkeypatc
     def refuse(_voucher_no):
         raise RefusedError("Estimate has issued silver bars.")
 
-    host.presenter = types.SimpleNamespace(delete_estimate=refuse)
+    host.db_manager = types.SimpleNamespace(delete_single_estimate=refuse)
 
     controller.delete_current_estimate()
 
@@ -543,13 +542,11 @@ def test_clear_form_resets_modes_and_focuses_first_row(workflow_host):
     host.last_balance_amount = 100.0
     host.return_mode = True
     host.silver_bar_mode = True
-    host.presenter = types.SimpleNamespace(
-        generate_voucher=lambda: host.status_calls.append(("generated", 0))
-    )
+    host.db_manager = types.SimpleNamespace(generate_voucher_no=lambda: "NEXT")
 
     controller.clear_form(confirm=False)
 
-    assert host.voucher_edit.text() == ""
+    assert host.voucher_edit.text() == "NEXT"
     assert host.note_edit.text() == ""
     assert host.silver_rate_spin.value() == pytest.approx(0.0)
     assert host.last_balance_silver == 0.0
@@ -575,14 +572,77 @@ def test_confirm_exit_respects_unsaved_state(workflow_host, confirmations):
     assert confirmations.shown[-1].startswith("Unsaved Estimate")
 
 
-def test_show_history_calls_presenter(workflow_host):
+def test_a_failed_number_leaves_the_box_empty_and_says_so(workflow_host):
     host, controller = workflow_host
-    calls = []
-    host.presenter = types.SimpleNamespace(open_history=lambda: calls.append("history"))
+    host.set_voucher_number("7")
+
+    def fail():
+        raise StorageError("database failure")
+
+    host.db_manager = types.SimpleNamespace(generate_voucher_no=fail)
+
+    controller.show_next_voucher_number()
+
+    assert host.voucher_edit.text() == ""
+    assert host.notifications == ["database failure"]
+    assert host.notification_levels == ["error"]
+
+
+def test_show_history_opens_the_chosen_estimate(workflow_host, monkeypatch):
+    host, controller = workflow_host
+    loaded, applied = object(), []
+    _saved(monkeypatch, loaded)
+    monkeypatch.setattr(
+        controller, "apply_loaded_estimate", lambda value: applied.append(value) or True
+    )
+
+    controller.open_history_dialog = lambda: None
+    controller.show_history()
+    assert applied == []
+
+    controller.open_history_dialog = lambda: "H001"
+    controller.show_history()
+    assert applied == [loaded]
+    assert host.notifications == []
+
+
+@pytest.mark.parametrize(
+    "saved,message,level",
+    [
+        (None, "No estimate H001. Your current entry was kept.", "warning"),
+        (object(), "Estimate H001 could not be opened.", "error"),
+        (
+            StorageError("Line 2 could not be read."),
+            "Estimate H001 could not be opened: Line 2 could not be read.",
+            "error",
+        ),
+    ],
+)
+def test_show_history_says_why_an_estimate_was_not_opened(
+    workflow_host, monkeypatch, saved, message, level
+):
+    host, controller = workflow_host
+    _saved(monkeypatch, saved)
+    monkeypatch.setattr(controller, "apply_loaded_estimate", lambda _loaded: False)
+    controller.open_history_dialog = lambda: "H001"
 
     controller.show_history()
 
-    assert calls == ["history"]
+    assert (host.notifications, host.notification_levels) == ([message], [level])
+
+
+def test_show_history_reports_a_history_window_that_cannot_open(workflow_host):
+    host, controller = workflow_host
+
+    def fail():
+        raise RuntimeError("history boom")
+
+    controller.open_history_dialog = fail
+
+    controller.show_history()
+
+    assert host.notifications == ["Estimate History could not be opened: history boom"]
+    assert host.notification_levels == ["error"]
 
 
 def test_toggle_modes_updates_indicator(workflow_host):
@@ -645,20 +705,8 @@ def test_delete_current_row_leaves_an_empty_only_row_alone(workflow_host):
     assert host.status_calls[-1][0] == "This row is already empty."
 
 
-def test_prompt_item_selection_and_open_history_dialog(workflow_host, monkeypatch):
+def test_open_history_dialog_returns_the_chosen_number(workflow_host, monkeypatch):
     host, controller = workflow_host
-
-    class _SelectionDialog:
-        def __init__(self, db_manager, code, parent=None):
-            self.db_manager = db_manager
-            self.code = code
-            self.parent = parent
-
-        def exec(self):
-            return workflow_module.QDialog.DialogCode.Accepted
-
-        def get_selected_item(self):
-            return {"code": "SEL001"}
 
     class _HistoryDialog:
         def __init__(self, db_manager, parent=None):
@@ -676,31 +724,25 @@ def test_prompt_item_selection_and_open_history_dialog(workflow_host, monkeypatc
         def deleteLater(self):
             pass
 
-    monkeypatch.setattr(workflow_module, "ItemSelectionDialog", _SelectionDialog)
     monkeypatch.setitem(
         __import__("sys").modules,
         "silverestimate.ui.estimate_history",
         types.SimpleNamespace(EstimateHistoryDialog=_HistoryDialog),
     )
 
-    selected = controller.prompt_item_selection("bad")
-    voucher = controller.open_history_dialog()
-
-    assert selected == {"code": "SEL001"}
-    assert voucher == "H001"
+    assert controller.open_history_dialog() == "H001"
 
 
-def test_show_silver_bar_management_and_alias(workflow_host):
+def test_show_silver_bars_opens_the_main_window_screen(workflow_host):
     host, controller = workflow_host
     calls = []
     host.main_window = types.SimpleNamespace(
         show_silver_bars=lambda: calls.append("bars")
     )
 
-    controller.show_silver_bar_management()
     controller.show_silver_bars()
 
-    assert calls == ["bars", "bars"]
+    assert calls == ["bars"]
 
 
 def test_apply_loaded_estimate_preserves_saved_codes_and_pieces(workflow_host):

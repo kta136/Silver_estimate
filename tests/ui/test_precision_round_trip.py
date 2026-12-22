@@ -7,6 +7,7 @@ import pytest
 from silverestimate.domain.estimate_entry import EstimateEntryRowState
 from silverestimate.domain.estimate_models import EstimateLineCategory
 from silverestimate.persistence.database_manager import DatabaseManager
+from silverestimate.services.estimate_entry_persistence import load_saved_estimate
 from silverestimate.ui.print_report import estimate_report
 from tests.factories import estimate_totals, regular_item
 from tests.print_support import report_text, summary_of
@@ -66,7 +67,7 @@ def test_purity_above_100_survives_calculation_save_inventory_and_print(
     printed = report_text(estimate_report(saved, show_tunch=True))
     assert "125.50%" in printed and "125.50" in printed and "12.55" in printed
     assert widget.workflow_controller.apply_loaded_estimate(
-        widget.presenter.load_estimate("HIGH")
+        load_saved_estimate(db, "HIGH")
     )
     widget.note_edit.setText("Preserve high Tunch")
     assert widget.workflow_controller.save_estimate(continue_editing=True)
@@ -150,7 +151,7 @@ def test_entry_save_inventory_history_and_print_agree(
         "GRAND TOTAL (₹)": "128",
     }
     assert widget.workflow_controller.apply_loaded_estimate(
-        widget.presenter.load_estimate("1")
+        load_saved_estimate(precision_db, "1")
     )
     reloaded = widget.item_table.get_all_rows()
     assert {
@@ -176,7 +177,7 @@ def test_loading_printing_and_note_only_save_preserve_legacy_line_amounts(
     before = db.get_estimate_by_voucher("old")
     widget = make_estimate_widget(db)
     assert widget.workflow_controller.apply_loaded_estimate(
-        widget.presenter.load_estimate("old")
+        load_saved_estimate(db, "old")
     )
     row = widget.item_table.get_all_rows()[0]
     assert row.fine_weight == 9.365625 and row.wage_amount == 10.125

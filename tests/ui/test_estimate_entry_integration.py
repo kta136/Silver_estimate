@@ -292,12 +292,12 @@ def test_revisiting_row_with_same_code_preserves_manual_overrides(
         "wage_type": "WT",
     }
 
-    def _handle_item_code(row, code):
+    def fill_from_code(row, code):
         lookup_calls.append((row, code))
-        widget.populate_row(row, master_item)
+        widget.table_controller._get_table_adapter().populate_row(row, master_item)
         return True
 
-    widget.presenter.handle_item_code = _handle_item_code
+    widget.table_controller.fill_from_code = fill_from_code
 
     # Initial lookup/populate from item master.
     table.set_cell_text(0, COL_CODE, "ITM1")

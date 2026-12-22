@@ -7,13 +7,13 @@ import pytest
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QMessageBox, QWidget
 
+from silverestimate.controllers import main_commands
 from silverestimate.persistence.database_driver import (
     DatabaseAuthenticationError,
     MaintenanceBusyError,
 )
 from silverestimate.persistence.database_manager import DatabaseManager
 from silverestimate.security import credential_store
-from silverestimate.services import main_commands
 from silverestimate.services.item_catalog_transfer import export_item_catalog_rows
 from silverestimate.services.password_change_service import PasswordChangeStatus
 from silverestimate.ui.database_maintenance import run_database_maintenance
@@ -291,8 +291,10 @@ def test_catalog_command_runs_import_on_worker_and_refreshes_on_ui(
 
     monkeypatch.setattr(transfer, "load_item_catalog_file", observed_load)
     commands = main_commands.MainCommands(host, database)
-    result = commands.restore_item_catalog()
-    assert result.succeeded is not invalid
+    commands.restore_item_catalog()
+    assert [title for title, _ in messages] == [
+        "Restore Failed" if invalid else "Restore Complete"
+    ]
     assert worker_ids and worker_ids[0] != owner
     assert all(thread == owner for _, thread in messages)
     assert not commands._catalog_import_active
@@ -338,7 +340,7 @@ def test_catalog_backup_runs_export_on_worker_and_reports_on_ui(
 
     monkeypatch.setattr(transfer, "export_item_catalog_rows", observed_export)
     commands = main_commands.MainCommands(host, database)
-    assert commands.create_item_catalog_backup().succeeded
+    commands.create_item_catalog_backup()
     qtbot.waitUntil(lambda: commands._catalog_export_thread is None, timeout=10_000)
     assert worker_ids and worker_ids[0] != owner
     # A message box opened on the worker thread freezes the window.

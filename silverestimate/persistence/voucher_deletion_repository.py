@@ -110,18 +110,6 @@ class VoucherDeletionRepository:
     def __init__(self, database: DatabaseManager) -> None:
         self._db = database
 
-    def preview(self, criteria: VoucherDeletionRange) -> VoucherDeletionPreview:
-        conn = self._db.conn
-        if conn is None:
-            raise RuntimeError("Database is unavailable.")
-        if conn.in_transaction:
-            raise RuntimeError("Finish the current database transaction first.")
-        conn.execute("BEGIN")
-        try:
-            return fetch_voucher_deletion_preview(conn.cursor(), criteria)
-        finally:
-            conn.rollback()
-
     def delete(self, preview: VoucherDeletionPreview) -> VoucherDeletionResult:
         conn = self._db.conn
         if conn is None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from importlib.util import find_spec
 
 import pytest
 from PySide6.QtCore import QTimer
@@ -10,9 +11,9 @@ from silverestimate.controllers import startup_controller
 from silverestimate.controllers.startup_controller import StartupResult, StartupStatus
 from silverestimate.infrastructure import application as application_module
 from silverestimate.infrastructure.application import (
+    MODULES_NEEDED_AFTER_SIGN_IN,
     ApplicationBuilder,
     ApplicationContext,
-    StartupError,
 )
 from silverestimate.infrastructure.logger import DEFAULT_BACKUP_DAYS
 from silverestimate.persistence.database_manager import DatabaseManager
@@ -68,6 +69,12 @@ def start_up(tmp_path, monkeypatch, qt_application_state):
         "authenticate_and_prepare",
         lambda _self: state.result,
     )
+
+    def no_window(*_args, **_kwargs):
+        raise AssertionError("No window may open.")
+
+    monkeypatch.setattr("silverestimate.ui.main_window.MainWindow", no_window)
+    monkeypatch.setattr(application_module, "import_module", lambda _name: None)
     return state
 
 
@@ -78,16 +85,6 @@ def database(tmp_path):
     )
     yield manager
     manager.close()
-
-
-def _no_window(**_kwargs):
-    raise AssertionError("No window may open.")
-
-
-def _builder(main_window_factory=_no_window, preload=lambda: None):
-    return ApplicationBuilder(
-        main_window_factory=main_window_factory, startup_preloader=preload
-    )
 
 
 @pytest.mark.parametrize(
@@ -108,7 +105,7 @@ def test_run_exits_without_a_window_when_sign_in_does_not_finish(
 ):
     start_up.result = startup_result
 
-    assert _builder().run() == expected_exit_code
+    assert ApplicationBuilder().run() == expected_exit_code
     assert start_up.messages == []
 
 
@@ -125,21 +122,22 @@ def test_log_retention_follows_the_automatic_cleanup_setting(
     )
     start_up.log_config["auto_cleanup"] = auto_cleanup
 
-    _builder().run()
+    ApplicationBuilder().run()
 
     assert [setup["backup_days"] for setup in start_up.log_setups] == [backup_days]
     assert cleaned == cleanups
 
 
 def test_run_shows_the_window_runs_the_event_loop_and_closes_the_database(
-    start_up, qt_app, database
+    start_up, qt_app, database, monkeypatch
 ):
     start_up.result = StartupResult(status=StartupStatus.OK, db=database)
     seen = []
 
-    def main_window_factory(*, db_manager, logger):
+    def main_window(db_manager, logger, *, defer_runtime):
         assert db_manager is database
         assert logger is logging.getLogger("test.application_builder")
+        assert defer_runtime is True
         window = QMainWindow()
 
         def finish():
@@ -149,7 +147,9 @@ def test_run_shows_the_window_runs_the_event_loop_and_closes_the_database(
         QTimer.singleShot(0, finish)
         return window
 
-    assert _builder(main_window_factory).run() == 42
+    monkeypatch.setattr("silverestimate.ui.main_window.MainWindow", main_window)
+
+    assert ApplicationBuilder().run() == 42
 
     assert seen == [(True, True)]
     assert database.conn is None
@@ -159,29 +159,40 @@ def test_run_shows_the_window_runs_the_event_loop_and_closes_the_database(
     assert start_up.messages == []
 
 
-def test_startup_preloader_runs_in_the_background(qtbot):
-    calls = []
+def test_startup_preloader_runs_in_the_background(qtbot, monkeypatch):
+    imported = []
     context = ApplicationContext()
+    monkeypatch.setattr(application_module, "import_module", imported.append)
 
-    _builder(preload=lambda: calls.append("preloaded"))._schedule_startup_preload(
-        context
-    )
+    ApplicationBuilder()._schedule_startup_preload(context)
 
     # It waits for the event loop, so it never delays the sign-in window.
     assert context.startup_preload_thread is None
-    qtbot.waitUntil(lambda: calls == ["preloaded"], timeout=2000)
+    qtbot.waitUntil(
+        lambda: imported == list(MODULES_NEEDED_AFTER_SIGN_IN), timeout=2000
+    )
     context.startup_preload_thread.join(timeout=2)
 
 
+@pytest.mark.parametrize("module", MODULES_NEEDED_AFTER_SIGN_IN)
+def test_every_preloaded_module_exists(module):
+    # A wrong name here fails quietly and only makes the first window slower.
+    assert find_spec(module) is not None
+
+
 def test_a_window_that_cannot_start_is_reported_and_closes_the_database(
-    start_up, database
+    start_up, database, monkeypatch
 ):
     start_up.result = StartupResult(status=StartupStatus.OK, db=database)
 
-    def main_window_factory(**_kwargs):
-        raise StartupError("boom")
+    def main_window(*_args, **_kwargs):
+        raise RuntimeError("boom")
 
-    assert _builder(main_window_factory).run() == 1
+    monkeypatch.setattr("silverestimate.ui.main_window.MainWindow", main_window)
+
+    assert ApplicationBuilder().run() == 1
 
     assert database.conn is None
-    assert start_up.messages == [("Initialization Error", "boom")]
+    [(title, message)] = start_up.messages
+    assert title == "Fatal Error"
+    assert message.endswith("Error: boom")

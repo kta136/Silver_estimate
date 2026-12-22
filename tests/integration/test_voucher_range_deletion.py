@@ -8,6 +8,9 @@ from silverestimate.domain.voucher_deletion import VoucherDeletionRange
 from silverestimate.persistence import schema
 from silverestimate.persistence.draft_repository import saved_estimate_mark
 from silverestimate.persistence.estimates_repository import EstimatesRepository
+from silverestimate.persistence.voucher_deletion_repository import (
+    fetch_voucher_deletion_preview,
+)
 from tests.integration.test_repositories import FakeDB
 
 
@@ -56,8 +59,12 @@ def snapshot(db):
 
 
 def preview(db, start="0", end="1000"):
-    return EstimatesRepository(db).preview_voucher_deletion(
-        VoucherDeletionRange("voucher", start, end)
+    return preview_range(db, "voucher", start, end)
+
+
+def preview_range(db, mode, start, end):
+    return fetch_voucher_deletion_preview(
+        db.conn.cursor(), VoucherDeletionRange(mode, start, end)
     )
 
 
@@ -114,14 +121,9 @@ def test_numeric_comparison_handles_padding_letters_and_oversized_ids(database):
 def test_dates_are_inclusive_and_include_alphanumeric_vouchers(database):
     for number, day in (("A1", "03"), ("A2", "04"), ("A3", "05"), ("A4", "06")):
         voucher(database, number, f"2026-10-{day}")
-    repo = EstimatesRepository(database)
-    selected = repo.preview_voucher_deletion(
-        VoucherDeletionRange("date", "2026-10-04", "2026-10-05")
-    )
+    selected = preview_range(database, "date", "2026-10-04", "2026-10-05")
     assert [r.voucher_no for r in selected.rows] == ["A2", "A3"]
-    same_day = repo.preview_voucher_deletion(
-        VoucherDeletionRange("date", "2026-10-04", "2026-10-04")
-    )
+    same_day = preview_range(database, "date", "2026-10-04", "2026-10-04")
     assert [r.voucher_no for r in same_day.rows] == ["A2"]
 
 

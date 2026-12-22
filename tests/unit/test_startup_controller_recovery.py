@@ -3,12 +3,12 @@ import logging
 import pytest
 
 from silverestimate.controllers import startup_controller as startup_module
+from silverestimate.controllers.authentication import AuthenticationResult
 from silverestimate.controllers.startup_controller import (
     StartupController,
     StartupStatus,
 )
 from silverestimate.security.credential_store import CredentialStoreError
-from silverestimate.services.auth_service import AuthenticationResult
 
 
 def _never(*_args, **_kwargs):
@@ -30,7 +30,6 @@ def test_authenticate_wipe_skips_database_initialization(monkeypatch):
 
     def _wipe(**kwargs):
         calls["wipe"] += 1
-        return True
 
     monkeypatch.setattr(
         startup_module,
@@ -45,6 +44,33 @@ def test_authenticate_wipe_skips_database_initialization(monkeypatch):
 
     assert result.status == StartupStatus.WIPED
     assert calls["wipe"] == 1
+
+
+@pytest.mark.parametrize("silent", [False, True])
+def test_a_failed_wipe_is_reported_once_and_opens_nothing(monkeypatch, caplog, silent):
+    def fail(**_kwargs):
+        raise OSError("file in use")
+
+    shown = []
+    monkeypatch.setattr(
+        startup_module,
+        "run_authentication",
+        lambda *_a, **_k: AuthenticationResult(wipe_requested=True, silent=silent),
+    )
+    monkeypatch.setattr(startup_module, "perform_data_wipe", fail)
+    monkeypatch.setattr(StartupController, "_initialize_database", _never)
+    monkeypatch.setattr(
+        startup_module.QMessageBox, "critical", lambda *args: shown.append(args[1:])
+    )
+
+    controller = StartupController(logger=logging.getLogger("test-startup-wipe-fail"))
+    result = controller.authenticate_and_prepare()
+
+    assert result.status == StartupStatus.FAILED
+    message = "A critical error occurred during data wipe: file in use"
+    assert shown == [("Data Wipe Error", message)]
+    # A silent wipe leaves no trace in the log.
+    assert (message in caplog.text) is not silent
 
 
 def test_device_binding_refuses_existing_bound_database_without_local_secret(

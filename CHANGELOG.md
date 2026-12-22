@@ -28,6 +28,8 @@
   Before, the wheel only scrolled it.
 - Cancelling a print at the printer no longer shows an empty "Print Failed"
   message.
+- A deletion or catalog restore from Settings that fails shows one message.
+  Before, a second one with the same reason followed it.
 
 ### Removed
 
@@ -38,6 +40,9 @@
   reported as done.
 - More than half of the printing code. Estimates and silver-bar lists now share
   one painter for preview, PDF and paper. The printed pages are the same.
+- Code that only passed calls along between the screens, the commands and the
+  database. Everything that opens a window now lives with the screens and
+  controllers, and a test keeps it out of the services and the database code.
 - Tests that only searched the source text. The build script's checks are now
   tested by running them.
 

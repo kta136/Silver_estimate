@@ -14,7 +14,6 @@ from silverestimate.domain.estimate_validation import (
 )
 from silverestimate.domain.voucher_deletion import (
     VoucherDeletionPreview,
-    VoucherDeletionRange,
     VoucherDeletionResult,
 )
 from silverestimate.persistence.database_driver import dbapi as sqlite3
@@ -437,12 +436,6 @@ class EstimatesRepository:
             return value if value <= SQLITE_MAX_INTEGER else None
         except TypeError, ValueError:
             return None
-
-    def preview_voucher_deletion(
-        self, criteria: VoucherDeletionRange
-    ) -> VoucherDeletionPreview:
-        with storage_errors(self._logger):
-            return VoucherDeletionRepository(self._db).preview(criteria)
 
     def delete_voucher_range(
         self, preview: VoucherDeletionPreview

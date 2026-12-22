@@ -4,6 +4,7 @@ import json
 import os
 from dataclasses import replace
 
+import pytest
 from PySide6.QtCore import QDate, QSize, Qt, QTimer
 from PySide6.QtGui import QFont, QPageLayout, QPainter, QPixmap
 from PySide6.QtPdf import QPdfDocument
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 from silverestimate.domain.estimate_models import EstimateLineCategory
 from silverestimate.persistence.draft_repository import DraftRecord
+from silverestimate.ui import message_dialogs
 from silverestimate.ui.estimate_draft_recovery import choose_recovery
 from silverestimate.ui.estimate_print_document import EstimatePrintDocument
 from silverestimate.ui.estimate_print_renderer import EstimatePrintRenderer
@@ -42,6 +44,8 @@ def capture_approved_gallery(
 
     def save(widget, name, *, full=False):
         if full:
+            # A window left maximized goes back to the screen's size.
+            widget.showNormal()
             widget.resize(width, height)
         widget.show()
         QApplication.processEvents()
@@ -137,53 +141,85 @@ def capture_approved_gallery(
     save(login, "login")
     login.close()
 
-    def capture_modal(name):
-        def finish(attempt=0):
+    def capture_modal(name, title, open_dialog):
+        """Capture the dialog ``open_dialog`` shows, back out, return its result.
+
+        Every dialog that appears is closed, so an unexpected one fails the
+        check at the end instead of waiting for an answer forever.
+        """
+        seen = []
+
+        def finish():
             modal = QApplication.activeModalWidget()
-            if modal is None and attempt < 100:
-                QTimer.singleShot(20, lambda: finish(attempt + 1))
+            if modal is None:
                 return
-            assert modal is not None, name
+            poll.stop()
+            seen.append(modal.windowTitle())
             try:
-                save(modal, name, full=name == "print-preview-controls")
-                for button in modal.findChildren(QPushButton):
-                    if button.isVisible():
-                        text_width = button.fontMetrics().horizontalAdvance(
-                            button.text().replace("&&", "&")
-                        )
-                        assert text_width <= button.width() - 10, (
-                            name,
-                            button.text(),
-                            button.width(),
-                        )
-                if name == "delete-confirmation":
-                    assert modal.defaultButton() is modal.button(
-                        QMessageBox.StandardButton.Cancel
-                    )
+                if seen == [title]:
+                    inspect(modal)
             finally:
-                if isinstance(modal, QMessageBox):
-                    modal.button(QMessageBox.StandardButton.Cancel).click()
+                cancel = (
+                    modal.button(QMessageBox.StandardButton.Cancel)
+                    if isinstance(modal, QMessageBox)
+                    else None
+                )
+                if cancel is not None:
+                    cancel.click()
                 else:
                     modal.reject()
+                poll.start()
 
-        QTimer.singleShot(40, finish)
+        def inspect(modal):
+            save(modal, name, full=name == "print-preview-controls")
+            for button in modal.findChildren(QPushButton):
+                if button.isVisible():
+                    text_width = button.fontMetrics().horizontalAdvance(
+                        button.text().replace("&&", "&")
+                    )
+                    assert text_width <= button.width() - 10, (
+                        name,
+                        button.text(),
+                        button.width(),
+                    )
+            if name == "delete-confirmation":
+                assert modal.defaultButton() is modal.button(
+                    QMessageBox.StandardButton.Cancel
+                )
 
-    capture_modal("last-balance")
-    entry.workflow_controller.show_last_balance_dialog()
-    capture_modal("draft-recovery")
+        poll = QTimer()
+        poll.setInterval(20)
+        poll.timeout.connect(finish)
+        poll.start()
+        try:
+            result = open_dialog()
+        finally:
+            poll.stop()
+        assert seen == [title], (name, seen)
+        return result
+
+    capture_modal(
+        "last-balance",
+        "Enter Last Balance",
+        entry.workflow_controller.show_last_balance_dialog,
+    )
+    draft = DraftRecord("gallery", "100", "{}", "2026-09-06 10:30")
     assert (
-        choose_recovery(window, DraftRecord("gallery", "100", "{}", "2026-09-06 10:30"))
+        capture_modal(
+            "draft-recovery",
+            "Recover Unfinished Estimate",
+            lambda: choose_recovery(window, draft),
+        )
         == "cancel"
     )
-    import silverestimate.ui.estimate_history as history_module
-
-    previous = history_module.QMessageBox
-    history_module.QMessageBox = QMessageBox
-    try:
-        capture_modal("delete-confirmation")
-        history.delete_selected_estimate()
-    finally:
-        history_module.QMessageBox = previous
+    voucher_no = history.get_selected_voucher()
+    with pytest.MonkeyPatch.context() as patch:
+        # The smoke fixture answers confirmations itself; show this one for real.
+        patch.setattr(message_dialogs, "_run_dialog", QMessageBox.exec)
+        capture_modal(
+            "delete-confirmation", "Delete Estimate", history.delete_selected_estimate
+        )
+    assert window.db.get_estimate_by_voucher(voucher_no) is not None
 
     sample = multi_section_print_estimate()
     sample["header"].update(voucher_no="100", date="2026-09-06", silver_rate=75000)
@@ -221,8 +257,11 @@ def capture_approved_gallery(
         manifest.append(dict(screen=name, rate=rate))
     manager = PrintManager(window.db, print_font=QFont("Segoe UI", 8))
     payload = manager.build_estimate_preview_payload("100", estimate_data=sample)
-    capture_modal("print-preview-controls")
-    manager.show_preview(payload, parent_widget=window)
+    capture_modal(
+        "print-preview-controls",
+        payload.title,
+        lambda: manager.show_preview(payload, parent_widget=window),
+    )
     (output / "manifest.json").write_text(
         json.dumps(manifest, indent=2), encoding="utf-8"
     )
